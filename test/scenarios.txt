@@ -1,0 +1,21 @@
+# FLOWS RATE(Mbit/s) RTT(ms) LOSS BUFFER(BDP) SECONDS [VAR=value]
+# random loss
+CC@0 1000 50 0 1 12
+CC@0 1000 50 loss_1% 1 12
+CC@0 1000 50 loss_5% 1 12
+CC@0 1000 50 loss_10% 1 12
+CC@0 1000 50 loss_20% 1 12
+CC@0 1000 10 loss_1% 1 12
+CC@0 1000 10 loss_5% 1 12
+CC@0 1000 10 loss_10% 1 12
+CC@0 1000 200 0 1 14 SKIP=7
+CC@0 1000 200 loss_1% 1 14 SKIP=7
+CC@0 1000 200 loss_5% 1 14 SKIP=7
+CC@0 1000 200 loss_10% 1 14 SKIP=7
+# bursts: 5% loss in runs of 5 on average
+CC@0 1000 50 loss_gemodel_1.05%_20% 1 12
+# jitter that reorders
+CC@0 1000 50 loss_1% 1 12 JITTER=5ms_distribution_normal
+# shallow buffers
+CC@0 1000 50 0 0.1 12
+CC@0 1000 50 0 0.02 12

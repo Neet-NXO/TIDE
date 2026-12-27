@@ -1,0 +1,34 @@
+# Bad networks. Same format as scenarios.txt.
+# long-distance link at peak hours: bursts and jitter on top of loss
+CC@0 1000 180 loss_gemodel_3%_17% 1 16 SKIP=8 JITTER=5ms
+# extreme loss
+CC@0 1000 50 loss_30% 1 12
+CC@0 1000 50 loss_40% 1 12
+# loss in both directions, so ACKs disappear as well
+CC@0 1000 100 loss_5% 1 14 SKIP=6 RLOSS=loss_5%
+CC@0 1000 100 loss_10% 1 14 SKIP=6 RLOSS=loss_20%
+# satellite
+CC@0 1000 600 loss_1% 1 30 SKIP=15
+# loss rate that keeps changing: 1, 15, 3, 25, 1 percent
+CC@0 1000 80 loss_1% 1 20 SKIP=2 CHANGE=4:1000:loss_15%/8:1000:loss_3%/12:1000:loss_25%/16:1000:loss_1%
+# bandwidth that keeps changing: 1000, 100, 500, 50, 1000 Mbit/s
+CC@0 1000 60 loss_1% 1 20 SKIP=2 CHANGE=4:100:loss_1%/8:500:loss_1%/12:50:loss_1%/16:1000:loss_1%
+# a one second outage every five seconds
+CC@0 1000 60 loss_2% 1 19 SKIP=2 CHANGE=4:1000:loss_100%/5:1000:loss_2%/9:1000:loss_100%/10:1000:loss_2%/14:1000:loss_100%/15:1000:loss_2%
+# weak Wi-Fi
+CC@0 1000 20 loss_3% 1 12 JITTER=8ms_distribution_pareto
+# 2% of the packets overtake the others by 25 ms, no loss
+CC@0 1000 50 0 1 12 EXTRA=reorder_2%_50%
+# rate limiters without a queue
+CC@0 200 40 0 1 12 POLICE=500000
+CC@0 200 150 loss_3% 1 16 SKIP=7 POLICE=250000
+# bufferbloat: 10 BDP of buffer
+CC@0 100 40 loss_1% 10 16
+# weak mobile signal
+CC@0 5 300 loss_10% 2 30 SKIP=10 JITTER=30ms_distribution_normal
+CC@0 20 100 loss_gemodel_3%_17% 5 20 JITTER=20ms_distribution_pareto
+# small downloads, one after the other
+CC@0 1000 180 loss_10% 1 40 BYTES=100000
+CC@0 1000 180 loss_10% 1 60 BYTES=2000000
+CC@0 1000 50 loss_5% 1 20 BYTES=100000
+CC@0 1000 50 loss_5% 1 30 BYTES=10000000

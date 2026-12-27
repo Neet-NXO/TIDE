@@ -1,0 +1,12 @@
+# Jitter that reorders. Same format as scenarios.txt.
+CC@0 1000 50 loss_1% 1 12 JITTER=5ms_distribution_normal
+CC@0 300 50 loss_1% 1 12 JITTER=5ms_distribution_normal
+CC@0 300 150 loss_1% 1 12 SKIP=6 JITTER=10ms_distribution_normal
+CC@0 300 50 0 1 12 JITTER=5ms_distribution_normal
+CC@0 300 50 loss_5% 1 12 JITTER=5ms_distribution_normal
+CC@0 300 50 loss_1% 1 12 JITTER=2ms_distribution_normal
+CC@0 300 50 loss_1% 1 12 JITTER=10ms_distribution_normal
+CC@0 300 50 loss_1% 1 12 JITTER=10ms
+CC@0 300 20 loss_1% 1 12 JITTER=3ms_distribution_normal
+CC@0 300 50 loss_gemodel_1.05%_20% 1 12 JITTER=5ms_distribution_pareto
+CC@0 50 80 loss_2% 2 12 JITTER=15ms_distribution_normal

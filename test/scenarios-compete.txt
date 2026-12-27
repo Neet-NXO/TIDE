@@ -1,0 +1,20 @@
+# CC against other algorithms in one bottleneck. CC is the flow under test.
+# BBRv1 pauses every 10 s, so give it some time.
+CC@0,bbr@4 1000 50 0 1 32 SKIP=12
+bbr@0,CC@4 1000 50 0 1 32 SKIP=12
+CC@0,bbr@0 1000 50 0 1 32 SKIP=12
+# other buffers, round-trip times and loss
+CC@0,bbr@4 1000 50 0 0.1 32 SKIP=12
+CC@0,bbr@4 1000 50 0 0.3 32 SKIP=12
+CC@0,bbr@4 1000 50 0 4 32 SKIP=12
+CC@0,bbr@4 1000 20 0 1 32 SKIP=12
+CC@0,bbr@4 1000 50 loss_1% 1 32 SKIP=12
+CC@0,bbr@4 1000 50 loss_5% 1 32 SKIP=12
+# more flows
+CC@0,CC@1,bbr@2,bbr@3 1000 50 0 1 32 SKIP=12
+CC@0,bbr@1,bbr@2,bbr@3 1000 50 0 1 32 SKIP=12
+# CUBIC must not suffer from what is done against BBR
+CC@0,cubic@4 1000 50 0 0.3 32 SKIP=12
+CC@0,cubic@4 1000 50 0 1 32 SKIP=12
+cubic@0,CC@4 1000 50 0 1 32 SKIP=12
+CC@0,cubic@4 1000 50 0 4 32 SKIP=12
