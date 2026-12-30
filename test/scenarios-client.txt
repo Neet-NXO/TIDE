@@ -1,0 +1,22 @@
+# An ordinary client: 6 MB of receive window, 64 MB of send buffer on our side.
+CC@0 100 50 loss_1% 1 24 RM=6 WM=64
+CC@0 100 180 loss_1% 1 24 RM=6 WM=64
+CC@0 100 180 loss_5% 1 24 RM=6 WM=64
+CC@0 200 180 loss_3% 1 24 RM=6 WM=64
+CC@0 1000 50 loss_1% 1 20 RM=6 WM=64
+CC@0 1000 50 loss_5% 1 20 RM=6 WM=64
+CC@0 1000 180 0 1 20 RM=6 WM=64
+CC@0 1000 180 loss_1% 1 20 RM=6 WM=64
+CC@0 1000 180 loss_5% 1 20 RM=6 WM=64
+CC@0 1000 180 loss_10% 1 20 RM=6 WM=64
+CC@0 1000 180 loss_gemodel_1%_20% 1 20 RM=6 WM=64
+# several connections at once, like a download tool
+CC@0,CC@0 300 180 loss_5% 1 20 RM=6 WM=64
+CC@0,CC@0,CC@0,CC@0 500 180 loss_5% 1 20 RM=6 WM=64
+CC@0,CC@0,CC@0,CC@0 1000 180 loss_3% 1 20 RM=6 WM=64
+# files, a new connection for each
+CC@0 100 60 0 1 20 RM=6 WM=64 BYTES=1000000
+CC@0 1000 50 loss_3% 1 20 RM=6 WM=64 BYTES=1000000
+CC@0 1000 180 loss_1% 1 24 RM=6 WM=64 BYTES=100000
+CC@0 1000 180 loss_5% 1 40 RM=6 WM=64 BYTES=1000000
+CC@0 1000 180 loss_5% 1 60 RM=6 WM=64 BYTES=20000000

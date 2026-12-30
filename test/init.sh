@@ -30,6 +30,9 @@ for n in a b; do
 	ns $n sysctl -qw net.ipv4.tcp_rmem="4096 ${RMEM:-4000000} 1000000000" \
 		net.ipv4.tcp_wmem="4096 1000000 1000000000" net.ipv4.tcp_no_metrics_save=1
 done
+# But that is not what real machines have.
+[ -n "$RM" ] && ns b sysctl -qw net.ipv4.tcp_rmem="4096 131072 $((RM << 20))"
+[ -n "$WM" ] && ns a sysctl -qw net.ipv4.tcp_wmem="4096 16384 $((WM << 20))"
 [ -n "$NOTS" ] && ns a sysctl -qw net.ipv4.tcp_timestamps=0
 # Resolve all neighbours now and keep them: a lost ARP reply is not the subject.
 for x in "a 10.0.1.2" "r1 10.0.1.1" "r1 10.0.2.2" "r2 10.0.2.1" "r2 10.0.3.2" "b 10.0.3.1"; do
@@ -53,6 +56,40 @@ fi
 ns r2 tc qdisc add dev r2b root netem delay ${half}ms ${JITTER//_/ } limit 1000000 ${LOSS//_/ } ${EXTRA//_/ }
 ns r2 tc qdisc add dev r2a root netem delay ${half}ms limit 1000000 ${RLOSS//_/ }
 [ -n "$FQ" ] && ns a tc qdisc add dev a0 root fq
+if [ -n "$SLOT" ]; then
+	slot="slot ${SLOT%:*}ms ${SLOT#*:}ms"
+	ns b ethtool -K b0 gro on
+	ns r2 tc qdisc change dev r2b root netem delay ${half}ms ${JITTER//_/ } limit 1000000 ${LOSS//_/ } ${EXTRA//_/ } $slot
+	ns r2 tc qdisc change dev r2a root netem delay ${half}ms limit 1000000 ${RLOSS//_/ } $slot
+fi
+if [ -n "$VARY" ]; then
+	# Every 0.2 to 1 s something else. Loss is mostly around a third of the value,
+	# with spikes of up to three times as much. The delay does not reorder packets.
+	( IFS=: read -r seed loss2 delay2 low <<<"$VARY"
+	  awk -v s=$seed -v L=$loss2 -v D=$delay2 -v C=$low -v R=$RATE 'BEGIN {
+		srand(s); d = D / 2; c = (100 + C) / 2
+		for (t = 0; t < 600; t += w) {
+			w = 0.2 + 0.8 * rand()
+			l = L / 3 * (0.3 + 1.4 * rand())
+			if (rand() < 0.2)
+				l = L * (1 + 2 * rand())
+			if (l > 60)
+				l = 60
+			d += (rand() - .5) * D * .8
+			d = d < 0 ? 0 : d > D ? D : d
+			c += (rand() - .5) * (100 - C) * .8
+			c = c < C ? C : c > 100 ? 100 : c
+			printf "%.2f %.2f %.1f %.1f\n", w, l, d, R * c / 100
+		} }' |
+	  while read -r w l d r; do
+		ns r2 tc qdisc change dev r2b root netem delay $(awk "BEGIN{print $half+$d}")ms rate 20gbit limit 1000000 loss $l%
+		ns r1 tc qdisc change dev r1b root netem rate ${r}mbit limit $BUF
+		read -r now _ </proc/uptime
+		echo "$now $r $l $d" >>"$OUT.path"
+		sleep $w
+	  done ) &
+fi
+read -r began _ </proc/uptime
 if [ -n "$CHANGE" ]; then
 	# Steps "at:rate:loss", separated by "/", e.g. 5:200:loss_5%/9:1000:
 	# A loss of 100% is an outage, in both directions.
@@ -74,6 +111,16 @@ for f in ${FLOWS//,/ }; do	# cc@start
 	pids="$pids $!"; port=$((port+1))
 done
 wait $pids
+# What the path could have carried in the time that counts, without headers.
+[ -n "$VARY" ] && awk -v a=$began -v from=$SKIP -v to=$SECS '
+	function add(until) {
+		b = t < a + from ? a + from : t
+		e = until > a + to ? a + to : until
+		if (e > b)
+			sum += (e - b) * r * (1 - l / 100)
+	}
+	{ add($1); t = $1; r = $2; l = $3 }
+	END { add(a + to); printf "capacity: %.1f\n", sum / (to - from) * 1448 / 1514 }' "$OUT.path"
 ns r1 tc -s qdisc show dev r1b | grep -oE 'Sent.*dropped [0-9]+' | sed 's/^/bottleneck: /'
 ns r2 tc -s qdisc show dev r2b | grep -oE 'Sent.*dropped [0-9]+' | sed 's/^/path: /'
 ns a cat /proc/net/netstat | awk '/^TcpExt/{if(!n){n=split($0,k," ")}else{split($0,v," ");for(i=2;i<=n;i++)if(v[i]>0&&k[i]~/Timeout|Spurious|LostRetr|FastRetr|SlowStartR|DSACK|Reneg|Recovery|Undo|Reorder|WinProbe|LossF/)printf "%s=%s ",k[i],v[i]}} END{print ""}' | sed 's/^/counters: /'

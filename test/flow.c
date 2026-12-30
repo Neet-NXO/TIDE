@@ -43,6 +43,7 @@ static void do_recv(int port)
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
 	int one = 1, s = socket(AF_INET, SOCK_STREAM, 0), c;
 
+	signal(SIGCHLD, SIG_IGN);
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 	if (bind(s, (void *)&a, sizeof(a)) || listen(s, 16))
 		die("listen");
@@ -50,11 +51,12 @@ static void do_recv(int port)
 		c = accept(s, NULL, NULL);
 		if (c < 0)
 			die("accept");
-		if (fork())
-			close(c);
-		else
+		if (!fork()) {
 			while (read(c, buf, sizeof(buf)) > 0)
 				;
+			exit(0);
+		}
+		close(c);
 	}
 }
 

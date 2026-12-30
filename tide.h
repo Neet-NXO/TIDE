@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
-/* Interface between glue.c and tide.rs. Keep the structures in step with the
- * ones there; both sides check the sizes.
+/* What the C files share, and the interface to tide.rs. Keep tide_in, tide_out,
+ * tide_trace and tide_info in step with the ones there; both sides check the sizes.
  */
 #ifndef TIDE_H
 #define TIDE_H
 
-#define TIDE_STATE_SIZE	104
+#include <linux/hrtimer.h>
+#include <net/inet_connection_sock.h>
+
+#define TIDE_STATE_SIZE	320
+#define TIDE_MAX_COPIES	4
 
 struct tide_in {
 	u64	mstamp;
@@ -17,49 +21,53 @@ struct tide_in {
 	u32	mdev_us;
 	u32	delivered;
 	u32	lost;
+	u32	sent;
+	u32	copies;
+	u32	dups;
 	u32	in_flight;
 	u32	cwnd;
 	u32	cwnd_clamp;
+	u32	window;
 	u32	mtu;
-	u32	jiffies;
-	u32	hz;
 	u32	random;
 	u32	prior_delivered;
 	s32	sample_delivered;
 	s32	losses;
 	u32	acked;
-	u32	path_rate;
-	u32	path_usual;
+	u32	extra;
+	u32	recalled;
+	u32	late;
 	bool	app_limited;
-	bool	blocked;
+	bool	blocked;		/* by the window or our send buffer */
+	bool	window_full;		/* by the window */
+	bool	idle;
 	bool	in_loss;
-	bool	greedy;
 };
 
 struct tide_trace {
-	u32	delivered;
-	u32	state;
 	u32	sent_state;
 	u32	sample;
 	u32	bw;
 	u32	loss;
 	u32	p0;
-	u32	p0_pkts;
-	u32	kappa;
 	u32	rtt_us;
 	u32	min_rtt_us;
-	u32	w_cur;
-	bool	queued;
-	bool	empty;
-	bool	excess;
-	bool	app_limited;
-	bool	rto;
-	bool	rival;
+	u32	want;
+	u32	room;
+	u32	waiting;
+	u32	app_limited;
 };
 
 struct tide_out {
 	u64	pacing_rate;
 	u32	cwnd;
+	u32	copies;
+	u32	copies_again;
+	u32	gap_us;
+	/* retransmit at the first sign of loss */
+	u32	eager;
+	/* to remember for the next connection, 0 = nothing new */
+	u32	loss;
 	u32	traced;
 	struct tide_trace trace;
 };
@@ -68,20 +76,7 @@ struct tide_info {
 	u32	bw;
 	u32	min_rtt_us;
 	u32	gain;
-	u32	p0;
-};
-
-/* A packet on its way out, for copies.c */
-struct tide_packet {
-	u32	allowed;
-	u32	len;
-	u32	unsent;
-	u32	segments;
-	u32	lost;
-	bool	syn;
-	bool	again;
-	bool	stuck;
-	bool	room;
+	u32	loss;
 };
 
 void tide_rs_init(void *state, u32 min_rtt_us, const struct tide_in *in,
@@ -91,20 +86,46 @@ void tide_rs_rto(void *state, u32 delivered, u32 lost);
 void tide_rs_ecn(void *state);
 u32 tide_rs_undo_cwnd(const void *state, u32 cwnd);
 void tide_rs_info(const void *state, struct tide_info *info);
-bool tide_rs_wants_copy(const struct tide_packet *packet);
+
+/* Per connection. The room that the kernel gives us only holds a pointer to it. */
+struct tide_flow {
+	u64	state[TIDE_STATE_SIZE / 8];	/* of tide.rs */
+
+	/* copies.c: what to do, << 8, and until when it is done */
+	u32	copies;
+	u32	copies_again;
+	u32	gap_us;
+	u64	done_us[TIDE_MAX_COPIES];
+	/* packets */
+	u32	copied;
+	u32	dups;
+	u32	dups_shown;
+	u32	late;
+	u32	late_shown;
+
+	struct sock	*sk;
+	struct hrtimer	timer;
+	bool	behind;		/* more is due than what we send at a time */
+	bool	armed;
+	bool	dead;
+};
 
 extern struct tcp_congestion_ops tcp_tide_ops;
+extern uint tide_extra;
 
-void tide_path_get(const struct sock *sk, u32 *rate, u32 *usual);
-void tide_path_add(const struct sock *sk, u32 packets);
-void tide_paths_init(void);
-
-#ifdef CONFIG_NETFILTER
+struct tide_flow *tide_flow_new(struct sock *sk);
+void tide_flow_release(struct tide_flow *f);
+void tide_copies_count(struct sock *sk, struct tide_flow *f);
+void tide_copies_run(struct sock *sk, struct tide_flow *f);
 int tide_copies_init(void);
 void tide_copies_exit(void);
-#else
-static inline int tide_copies_init(void) { return 0; }
-static inline void tide_copies_exit(void) { }
-#endif
+
+u32 tide_recall(const struct sock *sk);
+void tide_remember(const struct sock *sk, u32 loss);
+
+static inline struct tide_flow *tide_flow(const struct sock *sk)
+{
+	return *(struct tide_flow **)inet_csk_ca(sk);
+}
 
 #endif

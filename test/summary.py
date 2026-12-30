@@ -5,7 +5,7 @@ import re
 import sys
 
 num = lambda key, l: float(re.search(key + r'=([\d.]+)', l)[1])
-runs, order, name = {}, [], None
+runs, order, name, capacity = {}, [], None, {}
 for l in sys.stdin:
     if l.startswith('=='):
         name = l.strip()[3:]
@@ -15,6 +15,8 @@ for l in sys.stdin:
             order.append(key)
     elif l.startswith('cc='):
         runs[name][-1].append(l)
+    elif l.startswith('capacity:'):
+        capacity[id(runs[name][-1])] = float(l.split()[1])
     elif re.search('FAIL|BUG|WARN|rmmod', l):
         print('!!', name, l.strip())
 
@@ -37,6 +39,12 @@ for name in sorted(runs, key=lambda n: (order.index(re.sub('tide|bbr|cubic', '',
     retr = [sum(num('mbps', l) * num('retrans', l) for l in x) / max(t, .01) for x, t in zip(r, total)]
     jain = [sum(num('mbps', l) for l in x) ** 2 / len(x) /
             max(sum(num('mbps', l) ** 2 for l in x), 1e-9) for x in r]
+    if id(r[0]) in capacity:
+        # the path is different in every run
+        used = [100 * t / capacity[id(x)] for x, t in zip(r, total)]
+        print(head, 'used=%3.0f%% of what the path could carry (%.0f-%.0f)' % (
+            mean(used), min(used), max(used)), end=' ')
+        head = ''
     print(head, 'mbps=%6.1f +-%5.1f (%.1f-%.1f) retrans=%5.2f%% rtt=%6.1f rwnd=%2.0f%% jain=%.2f runs=%d' % (
         mean(total), stderr(total), min(total), max(total), mean(retr),
         mean([mean([num('rtt', l) for l in x]) for x in r]),

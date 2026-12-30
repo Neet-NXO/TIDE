@@ -1,44 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
-//! TIDE: sender-only TCP congestion control that tells random loss from
-//! congestion loss.
+//! TIDE: sender-only TCP congestion control for bad paths. It goes for a high and
+//! steady rate, not for few retransmissions, and it does not make room for others.
 //!
-//! This is the one-sided (TCP) form of the TIDE controller of WWG, a tunnel, see
-//! https://github.com/Neet-NXO/WWG. The receiver runs a stock TCP stack.
+//! Two things keep TCP slow on a long path that loses packets, and neither is the
+//! capacity.
 //!
-//! ```text
-//!   p0   = loss rate that is still there after we slowed down and the queue
-//!          drained. It cannot be caused by our own rate, so it is random.
-//!   B    = max over 10 rounds of delivery_rate / (1 - min(p, p0 - margin))
-//!   rate = gain * B
-//! ```
+//! 1. The sender takes loss and delay for its own fault and slows down. So here
+//!    nothing but the delivery rate decides:
 //!
-//! Only loss in excess of p0, or a standing queue, counts as congestion.
+//!    ```text
+//!      p0   = loss that is still there in Down, when we send 25% less
+//!      B    = max over 10 rounds of delivery_rate / (1 - p0)
+//!      rate = gain * B, whatever gets lost and however long the queue is
+//!    ```
 //!
-//! ```text
-//!   Startup -> Drain -> Cruise -> Up -> Down -> Cruise -> ...
-//!                         |  ^
-//!                         v  |      (we yield, but the queue does not drain)
-//!                       Compete <-> CompeteDrain
-//! ```
+//!    ```text
+//!      Startup -> Drain -> Cruise -> Up -> Down -> Cruise -> ...
+//!    ```
 //!
-//! In Compete the window follows CUBIC, or matches BBRv1 while there is evidence
-//! of a competitor that never backs off, see [`Flow::watch_rival`].
+//! 2. The receive window of the peer, a few MB for most clients, cannot move past
+//!    a hole, and TCP needs a round trip to notice one and another one if the
+//!    retransmission gets lost as well. Most of the time everybody waits and the
+//!    path is idle. So here, when the window is what we wait for, that idle time
+//!    is used to send everything that is not confirmed again, some milliseconds
+//!    apart and without waiting for a sign of loss, see [`Flow::plan_repeats`].
 //!
 //! Statistics are kept per round, that is one round trip but at least 5 ms. The
 //! packets ACKed during a round were sent during the round before it, so every
-//! verdict is about `sent_state`. That is the current state only for RTTs below
-//! 5 ms, where a round covers several round trips.
-//!
-//! What a sender alone cannot do, and what is used instead:
-//!
-//! * one-way delay: minimum RTT of the round minus the path minimum
-//! * loss runs seen by the receiver: packets marked lost per ACK that marks any
-//! * FEC: not possible, it needs a decoder at the peer
+//! verdict is about the state `sent`. That is the current state only for RTTs
+//! below 5 ms, where a round covers several round trips.
 //!
 //! # Kernel code
 //!
 //! Everything the algorithm needs to know comes in through [`Input`], and what it
-//! decides goes out through [`Output`]; glue.c does the rest. So there is no
+//! decides goes out through [`Output`]; the C files do the rest. So there is no
 //! unsafe code here and no call to the kernel. The object must not refer to any
 //! outside symbol. That includes the panic machinery: if the compiler cannot
 //! prove that an index or a division is fine, linking the module fails. Hence
@@ -56,34 +51,34 @@ const LOSS_SCALE: u32 = 16;
 const LOSS_UNIT: u32 = 1 << LOSS_SCALE;
 /// `p0_lost` keeps 4 fractional bits.
 const P0_FRAC: u32 = 4;
+/// Copies per packet: 1.0 == 256.
+const COPY_UNIT: u32 = 256;
 
 const MS: u32 = 1000;
-/// Window of the max filter for B.
+/// Window of the bandwidth filter, rounds.
 const BW_ROUNDS: u32 = 10;
 const ROUND_MIN_US: u32 = 5 * MS;
+/// min_rtt is the minimum of the last 10 to 20 s.
 const MIN_RTT_WIN_SECS: u32 = 10;
-/// The same while competing for the queue.
-const MIN_RTT_WIN_MAX_SECS: u32 = 60;
-const PROBE_RTT_US: u32 = 200 * MS;
-const CWND_INIT: u32 = 10;
 const CWND_MIN: u32 = 4;
-/// p0 covers at least this many packets.
+/// First window.
+const CWND_FIRST: u32 = 45;
+/// Memory of the loss floor in packets, or 5 rounds if that is more.
 const P0_MIN_PKTS: u32 = 2000;
-/// Assumed loss-free packets, on top.
+/// Prior of the loss floor: this many packets without loss.
 const P0_PRIOR: u32 = 50;
 const P0_MAX: u32 = LOSS_UNIT / 2;
 const LOSS_THRESH: u32 = LOSS_UNIT * 2 / 100;
-/// After so many rounds stop yielding to a queue filler.
-const QUEUED_ROUNDS: u32 = 8;
-/// BBR gives itself away every 10 s. Greedy, we may miss one of its pauses.
-const RIVAL_MS: u16 = 13000;
-const RIVAL_GREEDY_MS: u16 = 24000;
-/// No RTT sample.
+/// Loss in a smaller round than this does not end Startup by itself, packets.
+const STARTUP_LOSS_PKTS: u32 = 128;
+
+/// So many packets without a late one show that the path keeps the order.
+const ORDERLY_PKTS: u32 = 1500;
+
 const NO_RTT: u32 = u32::MAX;
 
-/* ---- interface to glue.c, keep in step with tide.h ---- */
+/* ---- interface to the C files, keep in step with tide.h ---- */
 
-/// What the kernel knows about the connection when an ACK arrives.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Input {
@@ -100,30 +95,39 @@ pub struct Input {
     /// Lifetime counters, packets.
     pub delivered: u32,
     pub lost: u32,
+    /// All that was sent, with retransmissions and copies.
+    pub sent: u32,
+    pub copies: u32,
+    /// What the peer reports to have got twice.
+    pub dups: u32,
     pub in_flight: u32,
     pub cwnd: u32,
     pub cwnd_clamp: u32,
+    /// Receive window of the peer, packets.
+    pub window: u32,
     /// Bytes on the wire per full packet.
     pub mtu: u32,
-    pub jiffies: u32,
-    pub hz: u32,
     pub random: u32,
     /// From the rate sample.
     pub prior_delivered: u32,
     pub sample_delivered: i32,
     pub losses: i32,
     pub acked: u32,
-    /// All TIDE connections to this address together, see paths.c: what they got
-    /// last, and what they usually get. 0 = unknown.
-    pub path_rate: u32,
-    pub path_usual: u32,
+    /// Module parameter: at most so many copies of a packet.
+    pub extra: u32,
+    /// Loss rate of earlier connections to this address, only for init().
+    pub recalled: u32,
+    /// Packets that came late although they were not sent again.
+    pub late: u32,
     pub app_limited: bool,
     /// Waiting for the peer's receive window or for our send buffer.
     pub blocked: bool,
+    /// Waiting for the peer's receive window.
+    pub window_full: bool,
+    /// The application has nothing more to send right now.
+    pub idle: bool,
     /// The stack is recovering from an RTO.
     pub in_loss: bool,
-    /// Module parameter: push a rival aside instead of sharing with it.
-    pub greedy: bool,
 }
 
 #[repr(C)]
@@ -131,73 +135,54 @@ pub struct Input {
 pub struct Output {
     pub pacing_rate: u64,
     pub cwnd: u32,
+    /// Copies per packet << 8: of what was sent once, and of retransmissions.
+    pub copies: u32,
+    pub copies_again: u32,
+    /// Time to the first copy, us. The next ones wait for twice as long each.
+    pub gap_us: u32,
+    /// Retransmit at the first sign of loss, do not wait for late packets.
+    pub eager: u32,
+    /// Loss rate to remember for the next connection to this address, 0 = no news.
+    pub loss: u32,
     /// A round ended, `trace` is valid.
     pub traced: u32,
     pub trace: Trace,
 }
 
-/// One finished round, for the debug log.
+/// For the kernel log, see tide_trace() in glue.c.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Trace {
-    pub delivered: u32,
-    pub state: u32,
     pub sent_state: u32,
     pub sample: u32,
     pub bw: u32,
     pub loss: u32,
     pub p0: u32,
-    pub p0_pkts: u32,
-    pub kappa: u32,
     pub rtt_us: u32,
     pub min_rtt_us: u32,
-    pub w_cur: u32,
-    pub queued: bool,
-    pub empty: bool,
-    pub excess: bool,
-    pub app_limited: bool,
-    pub rto: bool,
-    pub rival: bool,
+    pub want: u32,
+    pub room: u32,
+    pub waiting: u32,
+    pub app_limited: u32,
 }
 
+/// For `ss -i`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Info {
     pub bw: u32,
     pub min_rtt_us: u32,
     pub gain: u32,
-    pub p0: u32,
+    pub loss: u32,
 }
 
-/// A packet on its way out, see copies.c.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Packet {
-    /// Module parameter `copies`.
-    pub allowed: u32,
-    /// Payload, bytes.
-    pub len: u32,
-    /// Bytes that wait to be sent for the first time, not counting this packet.
-    pub unsent: u32,
-    pub segments: u32,
-    /// Lifetime counter of the connection.
-    pub lost: u32,
-    pub syn: bool,
-    /// It was sent before.
-    pub again: bool,
-    /// By a timer that expired several times in a row.
-    pub stuck: bool,
-    /// The application could have queued more.
-    pub room: bool,
-}
+const _: () = assert!(core::mem::size_of::<Tide>() <= 320);
+const _: () = assert!(core::mem::size_of::<Input>() == 128);
+const _: () = assert!(core::mem::size_of::<Output>() == 80);
 
-const _: () = assert!(core::mem::size_of::<Packet>() == 24);
-const _: () = assert!(core::mem::size_of::<Tide>() == 104);
-const _: () = assert!(core::mem::size_of::<Input>() == 112);
-const _: () = assert!(core::mem::size_of::<Output>() == 72);
-
-/// Functions called by glue.c. The references are valid and unique there: the
-/// stack holds the socket lock, and the state lives in the socket.
+/// The entry points. `extern "C"` and `no_mangle` are all that is unsafe about
+/// them: glue.c passes valid pointers to memory that nobody else uses, since the
+/// stack holds the socket lock.
 #[allow(unsafe_code)]
 mod ffi {
     use super::*;
@@ -219,7 +204,7 @@ mod ffi {
 
     #[no_mangle]
     pub extern "C" fn tide_rs_ecn(t: &mut Tide) {
-        t.set_ece(1);
+        t.ece = true;
     }
 
     #[no_mangle]
@@ -228,53 +213,13 @@ mod ffi {
     }
 
     #[no_mangle]
-    pub extern "C" fn tide_rs_wants_copy(p: &Packet) -> bool {
-        p.wants_copy()
-    }
-
-    #[no_mangle]
     pub extern "C" fn tide_rs_info(t: &Tide, info: &mut Info) {
         *info = Info {
             bw: t.bw.get(),
-            min_rtt_us: t.min_rtt_us,
-            gain: t.state().pacing_gain(),
-            p0: t.p0(),
+            min_rtt_us: t.min_rtt(),
+            gain: t.state.pacing_gain(),
+            loss: t.loss,
         };
-    }
-}
-
-/* ---- copies ---- */
-
-const COPY_SYN: u32 = 1;
-const COPY_AGAIN: u32 = 2;
-const COPY_END: u32 = 4;
-impl Packet {
-    /// Nobody can tell which packet gets lost, but we do know whose loss hurts. A
-    /// lost SYN costs a second. A lost retransmission costs another round trip or
-    /// a timeout. Behind the last packet there is no other that would make the
-    /// peer report the gap, so a timer has to run out. So send these twice.
-    ///
-    /// But only when the application has nothing more to send. Before that the wait
-    /// does not matter, the window has room for it, and copies do harm: the stack
-    /// counts what arrives twice as delivered twice, so B grows, more gets lost, and
-    /// more is copied.
-    fn wants_copy(&self) -> bool {
-        let allowed = |what| self.allowed & what != 0;
-
-        if self.syn {
-            return allowed(COPY_SYN);
-        }
-        // The next timeout takes twice as long, and until then this packet is all
-        // that is sent.
-        if self.stuck && self.again {
-            return allowed(COPY_AGAIN);
-        }
-        // Nothing got lost so far: do not expect it now. Large packets are bulk.
-        let ending = self.unsent == 0 && self.room;
-        if self.len == 0 || self.lost == 0 || self.segments > 8 || !ending {
-            return false;
-        }
-        allowed(if self.again { COPY_AGAIN } else { COPY_END })
     }
 }
 
@@ -326,19 +271,6 @@ fn isqrt(mut x: u64) -> u32 {
     root as u32
 }
 
-fn cbrt(a: u64) -> u32 {
-    let mut x = 0u64;
-
-    for bit in (0..=20).rev() {
-        let y = x | 1 << bit;
-
-        if y * y * y <= a {
-            x = y;
-        }
-    }
-    x as u32
-}
-
 /// Packets that bandwidth `bw` delivers in `us` microseconds, rounded up.
 #[inline]
 fn pkts(bw: u32, us: u32) -> u32 {
@@ -360,8 +292,8 @@ fn part(rate: u32, n: u32) -> u32 {
 /// Burst factor kappa << 4. With lambda corrected for the run length that
 /// independent loss produces by itself, (1 + lambda) / (1 - lambda) reduces to
 /// 2 * L * (1 - p0) - 1, where L is the mean run length.
-fn kappa_of(run_pkts: u16, run_cnt: u16, p0: u32) -> u32 {
-    let k = run_pkts as u32 * 32 / (run_cnt as u32).max(1); // 2L << 4
+fn kappa_of(run_pkts: u32, run_cnt: u32, p0: u32) -> u32 {
+    let k = (run_pkts * 32) / run_cnt.max(1); // 2L << 4
 
     clamp(part(k, LOSS_UNIT - p0.min(LOSS_UNIT)), 32, 33 << 4) - (1 << 4)
 }
@@ -375,11 +307,6 @@ fn sigma(p: u32, n: u32, known: u32, kappa: u32) -> u32 {
         var = var.wrapping_add(div(var.wrapping_mul(n as u64), known));
     }
     isqrt(var.wrapping_mul(kappa as u64)) >> 6 // sqrt(x << 20) is << 10
-}
-
-/// Milliseconds from a cut to 0.7 * w_max until CUBIC is back at w_max.
-fn cubic_k(w_max: u32) -> u32 {
-    cbrt(w_max as u64 * 750_000_000)
 }
 
 /// Windowed maximum, the algorithm of lib/win_minmax.c in the kernel: the best
@@ -444,72 +371,42 @@ impl Max {
 
 /* ---- state ---- */
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
 enum State {
+    #[default]
     Startup,
     Drain,
     Up,
     Down,
     Cruise,
-    ProbeRtt,
-    Compete,
-    CompeteDrain,
 }
 
 impl State {
-    #[inline]
-    fn from_bits(v: u32) -> Self {
-        match v & 7 {
-            0 => Self::Startup,
-            1 => Self::Drain,
-            2 => Self::Up,
-            3 => Self::Down,
-            4 => Self::Cruise,
-            5 => Self::ProbeRtt,
-            6 => Self::Compete,
-            _ => Self::CompeteDrain,
-        }
-    }
-
     #[inline]
     fn pacing_gain(self) -> u32 {
         match self {
             Self::Startup => GAIN_UNIT * 3,
             Self::Drain => GAIN_UNIT / 2,
-            Self::Up | Self::Compete => GAIN_UNIT * 5 / 4,
-            Self::Down | Self::CompeteDrain => GAIN_UNIT * 3 / 4,
-            Self::Cruise | Self::ProbeRtt => GAIN_UNIT,
+            Self::Up => GAIN_UNIT * 5 / 4,
+            Self::Down => GAIN_UNIT * 3 / 4,
+            Self::Cruise => GAIN_UNIT,
         }
     }
 }
 
-/// Cruise lost packets without a queue. Is it our rate?
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum Trial {
-    None,
-    /// We are slowing down; what is ACKed now was sent before.
-    Started,
-    /// Waiting for what Down shows.
-    Slow,
-    /// The loss went away. If it comes back soon, it was our rate.
-    Suspect,
-}
-
-/// Per connection. The kernel reserves 104 bytes for this and every one is in
-/// use. Fields that no two states need at the same time share a place, and small
-/// ones are packed into `bits`; both have accessors below.
+/// Per connection.
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default)]
 pub struct Tide {
     /// B, max over `BW_ROUNDS`.
     bw: Max,
-    min_rtt_us: u32,
-    /// Jiffies when `min_rtt_us` was last seen.
-    min_rtt_stamp: u32,
+    /// Minimum RTT since `min_rtt_ms`, and in the 10 s before that.
+    min_rtt_us: [u32; 2],
+    min_rtt_ms: u32,
 
     // current round
+    round_cnt: u32,
     /// Start time.
     round_us: u32,
     round_delivered: u32,
@@ -525,155 +422,121 @@ pub struct Tide {
     p0_pkts: u32,
     /// << `P0_FRAC`
     p0_lost: u32,
-    slot_a: u32,
-    slot_b: u32,
     /// Mean loss run = run_pkts / run_cnt.
-    run_pkts: u16,
-    run_cnt: u16,
+    run_pkts: u32,
+    run_cnt: u32,
     /// The same, collected in this round.
-    round_run_pkts: u16,
-    round_run_cnt: u16,
+    round_run_pkts: u32,
+    round_run_cnt: u32,
 
-    slot_c: u32,
-    slot_d: u32,
-    slot_e: u32,
+    /// Startup: bandwidth to beat by 25%, and rounds that did not.
+    full_bw: u32,
+    full_bw_cnt: u32,
+    /// Startup: when a queue showed up, 0 = there is none, and the delivery count
+    /// at that time.
+    queue_us: u32,
+    queue_delivered: u32,
+    /// Rounds until the next probe.
+    rounds_left: u32,
+    /// How often we may still check whether Startup has ended too early.
+    checks: u32,
+    /// Successful probes in a row.
+    up_streak: u32,
     /// Window to restore after an RTO.
     prior_cwnd: u32,
-    round_cnt: u32,
-    bits: u32,
-}
 
-macro_rules! shared {
-    ($($(#[$doc:meta])* $get:ident, $set:ident: $slot:ident;)*) => {
-        impl Tide {
-            $($(#[$doc])* #[inline] fn $get(&self) -> u32 { self.$slot }
-              #[inline] fn $set(&mut self, v: u32) { self.$slot = v; })*
-        }
-    };
-}
+    // copies
+    /// Copies per packet that it takes to leave no holes, << 8.
+    want: u32,
+    /// Copies per packet that the path has room for, << 8.
+    room: u32,
+    /// New data that arrives per time, smoothed.
+    rate: u32,
+    /// Loss rate without copies of everything, smoothed.
+    loss: u32,
+    /// Something got lost on this connection.
+    lossy: bool,
+    /// Send copies of everything, not only of retransmissions.
+    full: bool,
+    /// Rounds since that started, and what arrived in them.
+    trial_rounds: u32,
+    trial_pkts: u32,
+    trial_us: u32,
+    trial_window: u32,
+    /// Rounds to wait before the next try, and for how long after a failure.
+    pause: u32,
+    next_pause: u32,
+    /// Counter at the start of the round, and copies per time, smoothed.
+    round_copies: u32,
+    copies_bw: u32,
+    /// Retransmit at the first sign of loss, and rounds until we may do that.
+    eager: bool,
+    eager_pause: u32,
+    next_eager_pause: u32,
+    /// Copies of new data make packets look late. Rounds since the last ones.
+    copied_rounds: u32,
+    copies_seen: bool,
+    /// Packets that came in order since one did not.
+    orderly: u32,
+    late: u32,
+    /// Packets do come late.
+    disorder: bool,
+    /// Loss rates with and without, smoothed.
+    eager_loss: u32,
+    lazy_loss: u32,
+    /// How much faster than B we send to fill the window, of what `peak_bw` allows.
+    boost: u32,
+    /// Rounds in a row with a queue.
+    queued: u32,
+    /// How many times in a row there still was a queue after we slowed down.
+    stuck: u32,
+    /// When we last had to wait for the window, ms, 0 = never.
+    waiting_ms: u32,
+    /// Fastest that anything arrived for a few ms, in this round and usually.
+    burst_us: u32,
+    burst_arrived: u32,
+    burst_bw: u32,
+    peak_bw: u32,
+    /// Did we send faster than that, in this round and in the one before?
+    tried: [bool; 2],
+    /// Rounds left to look for more capacity, what we knew before, and rounds until
+    /// the next time.
+    search: u32,
+    search_bw: u32,
+    search_pause: u32,
 
-shared! {
-    /// Cruise: loss summed over rounds, to compare with the floor.
-    acc_pkts, set_acc_pkts: slot_a;
-    /// Compete: highest queue lately, us.
-    q_high, set_q_high: slot_a;
-    /// Cruise, with `acc_pkts`. Compete keeps `dip_ms` and `rival_ms` here.
-    acc_lost, set_acc_lost: slot_b;
-    /// Startup: bandwidth to beat by 25%.
-    full_bw, set_full_bw: slot_c;
-    /// Cruise, Down: B before we slowed down.
-    undo_bw, set_undo_bw: slot_c;
-    /// Compete: W_max of CUBIC, packets.
-    w_max, set_w_max: slot_c;
-    /// Compete, greedy, with a rival: the bandwidth we claim.
-    claim, set_claim: slot_c;
-    /// Startup: queue seen since, 0 = none. ProbeRtt: start time.
-    queue_us, set_queue_us: slot_d;
-    /// Compete: start of the CUBIC epoch.
-    epoch_ms, set_epoch_ms: slot_d;
-    /// Startup: delivery count at `queue_us`.
-    queue_delivered, set_queue_delivered: slot_e;
-    /// Compete: window, packets.
-    w_cur, set_w_cur: slot_e;
-}
-
-macro_rules! bits {
-    ($($(#[$doc:meta])* $get:ident, $set:ident: $shift:literal, $width:literal;)*) => {
-        impl Tide {
-            $($(#[$doc])* #[inline] fn $get(&self) -> u32 {
-                self.bits >> $shift & ((1 << $width) - 1)
-            }
-            #[inline] fn $set(&mut self, v: u32) {
-                let mask = ((1 << $width) - 1) << $shift;
-                self.bits = self.bits & !mask | v << $shift & mask;
-            })*
-        }
-    };
-}
-
-bits! {
-    state_bits, set_state_bits: 0, 3;
-    sent_bits, set_sent_bits: 3, 3;
-    /// Startup: rounds without 25% growth. Later: Down rounds in a row that left
-    /// a queue. Compete: rounds in a row with too much loss.
-    full_bw_cnt, set_full_bw_cnt: 6, 2;
-    /// Consecutive rounds with a standing queue.
-    queued_cnt, set_queued_cnt: 8, 4;
-    /// Rounds until the next probe.
-    rounds_left, set_rounds_left: 12, 7;
-    /// log2 multiplier of the time between probes.
-    up_backoff, set_up_backoff: 19, 2;
+    state: State,
+    /// State in which the packets ACKed in this round were sent.
+    sent: State,
     /// Some sample of the round was app limited.
-    app_limited, set_app_limited: 21, 1;
+    app_limited: bool,
+    /// In this round we had to wait for the window of the peer or for our buffer.
+    blocked: bool,
+    /// In the last round, more got lost than usual.
+    excess: bool,
+    /// Loss rate of the last round.
+    last_loss: u32,
+    /// In this round the path was full at some time.
+    filled: bool,
+    /// In the last round it was, and there were copies as well.
+    own_loss: bool,
     /// Loss counting of this round was restarted.
-    loss_shifted, set_loss_shifted: 22, 1;
+    loss_shifted: bool,
     /// An RTO polluted the loss count.
-    rto_seen, set_rto_seen: 23, 1;
+    rto_seen: bool,
     /// ECN echo or local drop in this round.
-    ece, set_ece: 24, 1;
-    /// Loss without a queue, see [`Trial`].
-    trial_bits, set_trial_bits: 25, 2;
-    in_loss, set_in_loss: 27, 1;
-    /// Successful probes in a row. Compete: rounds not to feed B with.
-    up_streak, set_up_streak: 28, 2;
+    ece: bool,
+    in_loss: bool,
     /// The round measures the current state, see `ack()`.
-    settled, set_settled: 30, 1;
-    /// Left Startup on loss alone, may be wrong.
-    early, set_early: 31, 1;
+    settled: bool,
+    /// Left Startup on little evidence, may be wrong.
+    early: bool,
 }
 
 impl Tide {
     #[inline]
-    fn state(&self) -> State {
-        State::from_bits(self.state_bits())
-    }
-
-    /// State in which the packets ACKed in this round were sent.
-    #[inline]
-    fn sent_state(&self) -> State {
-        State::from_bits(self.sent_bits())
-    }
-
-    #[inline]
-    fn trial(&self) -> Trial {
-        match self.trial_bits() {
-            0 => Trial::None,
-            1 => Trial::Started,
-            2 => Trial::Slow,
-            _ => Trial::Suspect,
-        }
-    }
-
-    #[inline]
-    fn set_trial(&mut self, v: Trial) {
-        self.set_trial_bits(v as u32);
-    }
-
-    #[inline]
-    fn testing(&self) -> bool {
-        matches!(self.trial(), Trial::Started | Trial::Slow)
-    }
-
-    /// Compete: ms for which the queue has been gone, 0 = it is there.
-    #[inline]
-    fn dip_ms(&self) -> u32 {
-        self.slot_b & 0xffff
-    }
-
-    #[inline]
-    fn set_dip_ms(&mut self, v: u32) {
-        self.slot_b = self.slot_b & 0xffff_0000 | v & 0xffff;
-    }
-
-    /// Compete: ms for which we still believe in a rival, 0 = there is none.
-    #[inline]
-    fn rival_ms(&self) -> u32 {
-        self.slot_b >> 16
-    }
-
-    #[inline]
-    fn set_rival_ms(&mut self, v: u16) {
-        self.slot_b = self.slot_b & 0xffff | (v as u32) << 16;
+    fn min_rtt(&self) -> u32 {
+        self.min_rtt_us[0].min(self.min_rtt_us[1])
     }
 
     /// The loss floor. The prior keeps one unlucky first round, 10 of 21 packets
@@ -703,7 +566,7 @@ impl Tide {
         // As long as Startup lasts, an unknown floor gets the benefit of the doubt.
         // Afterwards it is zero until we know better: who joins when the queue is
         // full may never get to see it empty.
-        let starting = self.state() == State::Startup || self.sent_state() == State::Startup;
+        let starting = self.state == State::Startup || self.sent == State::Startup;
         if n == 0 || self.p0_pkts == 0 && starting {
             return false;
         }
@@ -747,19 +610,58 @@ impl Tide {
     }
 
     fn enter_startup(&mut self) {
-        self.set_full_bw(0);
-        self.set_full_bw_cnt(0);
-        self.set_queue_us(0);
-        self.set_up_backoff(0);
-        self.set_up_streak(0);
-        self.set_acc_pkts(0);
-        self.set_acc_lost(0);
+        self.full_bw = 0;
+        self.full_bw_cnt = 0;
+        self.queue_us = 0;
+        self.up_streak = 0;
+    }
+
+    /// The stack waits a quarter of a round trip before it takes a gap for a loss,
+    /// if the path ever changed the order of packets. That is a long time if the
+    /// window waits as well. So do without, but only on a path that keeps the order.
+    fn watch_order(&mut self, p: u32, n: u32, late: u32) {
+        let moved = late != self.late;
+        let mut wrong = false;
+
+        self.late = late;
+        self.copied_rounds = if self.copies_seen {
+            0
+        } else {
+            self.copied_rounds + 1
+        };
+        self.copies_seen = false;
+        if self.rto_seen {
+            return;
+        }
+        if self.eager {
+            self.eager_loss = self.eager_loss - self.eager_loss / 4 + p / 4;
+            wrong = self.eager_loss > self.lazy_loss * 2 + LOSS_UNIT * 5 / 100;
+        } else {
+            self.lazy_loss = self.lazy_loss - self.lazy_loss / 4 + p / 4;
+        }
+        if self.copied_rounds >= 3 {
+            wrong |= moved;
+            self.orderly = self.orderly.saturating_add(n);
+        }
+        if wrong {
+            self.eager = false;
+            self.disorder = true;
+            self.orderly = 0;
+            self.eager_pause = self.next_eager_pause;
+            self.next_eager_pause = (self.next_eager_pause * 2).min(1024);
+        } else if self.eager_pause != 0 {
+            self.eager_pause -= 1;
+        } else if !self.eager && self.orderly >= ORDERLY_PKTS {
+            self.eager = true;
+            self.disorder = false;
+            self.eager_loss = self.lazy_loss;
+        }
     }
 
     /// An RTO marks everything in flight as lost. That says nothing about the
     /// loss rate, so leave it out.
     fn rto(&mut self, delivered: u32, lost: u32) {
-        self.set_rto_seen(1);
+        self.rto_seen = true;
         self.loss_lost = lost;
         self.loss_delivered = delivered;
     }
@@ -767,43 +669,28 @@ impl Tide {
     /// The round ends when this delivery count is ACKed: what was sent after it
     /// began, or, after an RTO, one round trip after that.
     fn round_end(&self) -> u32 {
-        if self.rto_seen() != 0 {
+        if self.rto_seen {
             self.loss_delivered.wrapping_add(1)
         } else {
             self.round_delivered
         }
     }
-
-    /// Is the queue that was there a moment ago gone, and not just because
-    /// everybody went down to 0.7?
-    fn queue_gone(&self, queue: u32) -> bool {
-        self.q_high() >= (self.min_rtt_us / 4).max(5 * MS)
-            && queue < self.q_high() / 16
-            && self.min_rtt_us.wrapping_add(queue)
-                < self.min_rtt_us.wrapping_add(self.q_high()) / 20 * 13
-    }
 }
 
 /// What the finished round showed.
 struct Round {
-    /// Packets whose fate became known, and those of them that were lost.
+    /// Packets whose fate became known.
     n: u32,
-    lost: u32,
-    p0: u32,
     /// Loss rate of the round.
     p: u32,
     /// Queueing delay, us.
     queue: u32,
-    queue_target: u32,
-    queued: bool,
     empty: bool,
-    /// More loss than the floor explains.
-    excess: bool,
+    /// More loss than the floor explains, or ECN.
     congested: bool,
     /// Bandwidth sample, and B before it.
     bw: u32,
     old_bw: u32,
-    elapsed: u32,
 }
 
 impl Round {
@@ -819,9 +706,6 @@ struct Flow<'a> {
     t: &'a mut Tide,
     i: &'a Input,
 }
-
-/// Loss in a smaller round than this does not end Startup by itself, packets.
-const STARTUP_LOSS_PKTS: u32 = 128;
 
 impl Flow<'_> {
     #[inline]
@@ -844,48 +728,50 @@ impl Flow<'_> {
         lo + ((self.i.random as u64 * (hi - lo + 1) as u64) >> 32) as u32
     }
 
-    /* ---- queue ---- */
-
     /// RTT noise that is not a queue. On a jittery path min_rtt is an outlier and
-    /// not even the minimum of a round gets back to it. Without this allowance
-    /// that looks like a standing queue, we slow down, see fewer samples, get even
-    /// further away from min_rtt, and so on down to zero.
+    /// not even the minimum of a round gets back to it.
     ///
     /// The measure is how far the typical RTT is above the minimum of the same
-    /// round. A queue raises both and hardly shows in it. The deviation that the
-    /// stack keeps is no good for this, it changes by a factor of four between
-    /// one round and the next.
-    ///
-    /// A little is not jitter: when many flows share a shallow buffer, the queue
-    /// goes up and down faster than any of them can tell. If that passed for an
-    /// empty queue, the overflow would be learned as random loss.
+    /// round. A queue raises both and hardly shows in it. A little is not jitter:
+    /// when many flows share a shallow buffer, the queue goes up and down faster
+    /// than any of them can tell. If that passed for an empty queue, the overflow
+    /// would be learned as random loss.
     fn jitter_us(&self) -> u32 {
-        (self.t.spread_us / 4 * 3).saturating_sub(self.t.min_rtt_us / 16)
-    }
-
-    fn queue_target_us(&self) -> u32 {
-        let bw = self.t.bw.get();
-        let mut target = (5 * MS).max(self.t.min_rtt_us / 100 * 15);
-        let inflight = pkts(bw, self.t.min_rtt_us).max(1);
-
-        // clamp(sqrt(200 / inflight), 0.35, 1): of several flows in one queue the
-        // larger one yields first, which is what makes them converge.
-        if inflight > 200 {
-            let scale = isqrt((200 * 65536 / inflight) as u64).max(90);
-            target = ((target as u64 * scale as u64) >> 8) as u32;
-        }
-        if bw != 0 {
-            target = target.wrapping_add(div(2 << BW_SCALE, bw).min(50 * MS as u64) as u32);
-        }
-        target.wrapping_add(self.jitter_us())
+        (self.t.spread_us / 4 * 3).saturating_sub(self.t.min_rtt() / 16)
     }
 
     /// Highest queueing delay at which the queue still counts as empty.
     fn empty_us(&self) -> u32 {
-        clamp(self.t.min_rtt_us / 8, 100, MS).wrapping_add(self.jitter_us())
+        clamp(self.t.min_rtt() / 8, 100, MS).wrapping_add(self.jitter_us())
+    }
+
+    /// Did we have to wait for the window of the peer, or for our send buffer, in
+    /// the last `rounds` round trips?
+    fn waited(&self, rounds: u32) -> bool {
+        self.t.waiting_ms != 0
+            && self.now_ms().wrapping_sub(self.t.waiting_ms) <= self.srtt() / MS * rounds + 2
+    }
+
+    fn waiting(&self) -> bool {
+        self.waited(1)
     }
 
     /* ---- rate and window ---- */
+
+    /// Startup may take a path that has just become longer for a queue, or a burst
+    /// of random loss for an overflow. So see at once whether twice as much gets
+    /// through. If the pipe was full after all, that costs one round trip.
+    fn checking(&self) -> bool {
+        self.t.state == State::Up && self.t.checks != 0
+    }
+
+    fn gain(&self) -> u32 {
+        if self.checking() {
+            GAIN_UNIT * 2
+        } else {
+            self.t.state.pacing_gain()
+        }
+    }
 
     /// Pacing rate in bytes/s for `gain` * `bw`.
     fn pacing_rate(&self, bw: u32, gain: u32) -> u64 {
@@ -905,7 +791,7 @@ impl Flow<'_> {
         // rate is bytes/us << 24; split the shift to stay inside 64 bits
         rate = (rate >> 12).wrapping_mul(1_000_000) >> 12;
         rate = rate.min(self.i.max_pacing_rate);
-        if self.t.state() != State::Startup || rate > current {
+        if self.t.state != State::Startup || rate > current {
             rate
         } else {
             current
@@ -914,24 +800,25 @@ impl Flow<'_> {
 
     fn target_cwnd(&self) -> u32 {
         let t = &*self.t;
-        let bw = t.bw.get();
+        let (bw, min_rtt) = (t.bw.get(), t.min_rtt());
 
-        if bw == 0 || t.min_rtt_us == NO_RTT {
-            return CWND_INIT;
+        if bw == 0 || min_rtt == NO_RTT {
+            return CWND_FIRST;
         }
-        let bdp = pkts(bw, t.min_rtt_us);
-        let window = match t.state() {
-            State::ProbeRtt => return (bdp / 2).max(CWND_MIN),
-            State::CompeteDrain => return bdp.max(CWND_MIN),
-            State::Compete => return t.w_cur().max(CWND_MIN),
-            State::Startup => (bdp / 2).wrapping_mul(5),
-            _ => bdp.wrapping_add((bdp as u64 * 3 / 10) as u32),
+        // Half a BDP more than what travels, for ACKs that come late or in bunches and
+        // for an RTT that goes up. More only makes a queue that nobody needs, unless
+        // it is not ours alone: the share of the path is the share of the queue.
+        let bdp = pkts(bw, min_rtt);
+        let window = if t.state == State::Startup || self.checking() || t.stuck >= 2 {
+            (bdp / 2).wrapping_mul(5)
+        } else {
+            (bdp / 2).wrapping_mul(3)
         };
         // 10 ms for delayed, stretched and aggregated ACKs, plus headroom. Less on
         // a short path, where 10 ms would be many BDP and let a TSO burst through
         // that the buffer cannot take. With jitter the typical RTT is well above
         // min_rtt.
-        let slack = pkts(bw, t.min_rtt_us.wrapping_mul(2).min(10 * MS));
+        let slack = pkts(bw, min_rtt.wrapping_mul(2).min(10 * MS));
 
         window
             .wrapping_add(slack)
@@ -947,21 +834,19 @@ impl Flow<'_> {
 
         // An RTO on a lossy path is mostly a lost retransmission. The RTO marks
         // all of the flight as lost, so take the slow start below for a round
-        // trip, until SACKs have told what really is missing. Then, unless a queue
-        // was standing, continue where we stopped.
-        if t.in_loss() != 0 && !i.in_loss
-            || i.in_loss && t.rto_seen() == 0 && t.queued_cnt() == 0 && t.ece() == 0
-        {
+        // trip, until SACKs have told what really is missing. Then continue where
+        // we stopped.
+        if t.in_loss && !i.in_loss || i.in_loss && !t.rto_seen {
             cwnd = cwnd.max(t.prior_cwnd.min(target));
         }
-        t.set_in_loss(i.in_loss as u32);
+        t.in_loss = i.in_loss;
 
         // Grow by what was delivered: after an RTO this is slow start. In Startup
         // never go below the initial window.
         let grown = cwnd.wrapping_add(i.acked);
-        if t.state() == State::Startup && i.delivered < CWND_INIT {
+        if t.state == State::Startup && i.delivered < CWND_FIRST {
             cwnd = grown;
-        } else if t.state() == State::Startup && !i.in_loss {
+        } else if t.state == State::Startup && !i.in_loss {
             cwnd = cwnd.max(grown.min(target));
         } else {
             cwnd = grown.min(target);
@@ -973,14 +858,14 @@ impl Flow<'_> {
         cwnd
     }
 
-    /* ---- state machine ---- */
+    /* ---- rounds ---- */
 
     fn start_round(&mut self, next: State) {
         let (now, i) = (self.now_us(), self.i);
         let t = &mut *self.t;
 
-        t.set_sent_bits(t.state_bits());
-        t.set_state_bits(next as u32);
+        t.sent = t.state;
+        t.state = next;
         t.round_cnt = t.round_cnt.wrapping_add(1);
         t.round_us = now;
         t.round_delivered = i.delivered;
@@ -989,204 +874,19 @@ impl Flow<'_> {
         t.round_rtt_us = NO_RTT;
         t.round_run_pkts = 0;
         t.round_run_cnt = 0;
-        t.set_app_limited(0);
-        t.set_loss_shifted(0);
-        t.set_rto_seen(0);
-        t.set_ece(0);
-        t.set_settled(0);
-    }
-
-    fn plan_cruise(&mut self) {
-        self.t
-            .set_rounds_left(self.random(3, 7) << self.t.up_backoff());
-    }
-
-    fn plan_compete(&mut self) {
-        self.t
-            .set_rounds_left(self.random(12, 19) << self.t.up_backoff().min(2));
-    }
-
-    /// We slowed down for `QUEUED_ROUNDS` rounds and somebody else kept the queue.
-    /// Take back the rate we had before, at the RTT that includes the queue.
-    fn enter_compete(&mut self) {
-        // Go back to the rate from before we yielded. But if the pipe itself became
-        // slower, that rate is gone, and the smoothed RTT still tells of the queue
-        // that this caused: several times what fits would be sent.
-        let bw = self.t.undo_bw().min(self.t.bw.get().saturating_mul(2));
-        let w = pkts(bw, self.srtt().min(self.t.round_rtt_us))
-            .max(self.i.in_flight)
-            .max(CWND_MIN);
-
-        self.t.set_w_cur(w);
-        self.t.set_w_max(w);
-        // start at the plateau of the cubic, not below it
-        self.t.set_epoch_ms(self.now_ms().wrapping_sub(cubic_k(w)));
-        self.t.set_up_backoff(0);
-        self.t.set_up_streak(0);
-        self.t.set_q_high(0);
-        self.t.set_dip_ms(0);
-        self.t.set_rival_ms(0);
-        self.plan_compete();
-    }
-
-    /// Is the competitor one that does not back off, like BBRv1? It ignores
-    /// losses, but every 10 s it stops for 200 ms to measure the RTT and then
-    /// resumes at full rate. When that happens, the queue is not just shorter but
-    /// gone, and stays so for several rounds. Others do not look like that: CUBIC
-    /// goes down to 0.7 after a loss, and so does the RTT if everybody in the queue
-    /// does it. Another TIDE that looks whether the queue is still there gives up
-    /// its part of the queue only, and for two rounds.
-    ///
-    /// An idle pipe is there to be used, whoever left it, so start filling it at
-    /// once. Not to yield any more needs the proof.
-    fn watch_rival(&mut self, queue: u32, bw: u32, round_ms: u32, old_bw: u32) {
-        let believe = if self.i.greedy {
-            RIVAL_GREEDY_MS
-        } else {
-            RIVAL_MS
-        };
-        let t = &mut *self.t;
-        let rtt_ms = t.min_rtt_us / MS;
-
-        t.set_rival_ms((t.rival_ms() - t.rival_ms().min(round_ms)) as u16);
-        if t.dip_ms() != 0 {
-            t.set_dip_ms(t.dip_ms().wrapping_add(round_ms).min(u16::MAX as u32));
-        }
-
-        if queue >= t.q_high() {
-            t.set_q_high(queue);
-        } else if t.dip_ms() == 0 {
-            t.set_q_high(t.q_high() - t.q_high() / 128);
-        }
-        if t.q_high() < (t.min_rtt_us / 4).max(5 * MS) {
-            t.set_dip_ms(0);
-            return;
-        }
-
-        // Once we know whom we deal with, we hold a good part of the queue and it
-        // does not get empty. Go by the RTT then.
-        let paused = if t.rival_ms() != 0 {
-            // our rate jumps to all of the pipe
-            self.i.greedy && bw / 9 * 8 > old_bw && bw >= t.claim() / 16 * 15
-                || queue < t.q_high() / 4
-                || t.min_rtt_us.wrapping_add(queue) < t.min_rtt_us.wrapping_add(t.q_high()) / 3 * 2
-        } else {
-            t.queue_gone(queue)
-        };
-        if paused && t.dip_ms() == 0 {
-            t.set_dip_ms(1);
-        }
-        // If we fill much of the buffer ourselves, the queue does not go away when
-        // the rival pauses. But then we get its part of the pipe at once. If others
-        // go down to 0.7, or have a look at the queue, our rate grows as well, but
-        // hardly by more than a half. With few packets per round it varies anyway.
-        if self.i.greedy
-            && t.rival_ms() == 0
-            && bw / 9 * 5 > old_bw
-            && pkts(old_bw, t.min_rtt_us) >= 100
-        {
-            t.set_dip_ms(1);
-            t.set_rival_ms(believe);
-            t.set_claim(bw);
-        }
-        if t.dip_ms() == 0 {
-            return;
-        }
-
-        if t.rival_ms() == 0 {
-            if !paused {
-                t.set_dip_ms(0);
-                if t.rounds_left() <= 1 {
-                    t.set_q_high(0); // see CompeteDrain
-                }
-            }
-            if t.dip_ms() >= (rtt_ms / 4 * 7).max(80) {
-                t.set_rival_ms(believe);
-                t.set_claim(t.bw.get());
-            }
-        } else if !paused && queue >= t.q_high() / 3 && bw < t.bw.get() / 8 * 7 {
-            // It is back, with the window it had before. We have used the pause and
-            // measured the whole pipe. Half of that is our share: a window of one
-            // BDP is what BBRv1 holds at half the rate. Whoever had more loses,
-            // whoever had less gains.
-            if self.i.greedy {
-                t.set_claim(t.claim().max(t.bw.get()));
-            } else {
-                t.reset_bw(t.bw.get() / 2);
-            }
-            t.set_up_streak(3); // rounds that still show the pause
-            t.set_rival_ms(believe);
-            t.set_dip_ms(0);
-        }
-        if t.dip_ms() > rtt_ms.wrapping_mul(6).wrapping_add(400).min(30000) {
-            t.set_rival_ms(0); // nobody came back
-            t.set_dip_ms(0);
-            t.set_q_high(0);
-        }
-    }
-
-    /// CUBIC window (RFC 9438: C = 0.4, beta = 0.7) with its Reno-friendly bound.
-    fn compete_round(&mut self, congested: bool) {
-        let rtt = self.srtt().max(1);
-        let now = self.now_ms();
-        let greedy = self.i.greedy;
-        let t = &mut *self.t;
-        let ms = now.wrapping_sub(t.epoch_ms());
-
-        if t.rival_ms() != 0 && t.dip_ms() == 0 && greedy {
-            // With the buffer full, the 2 BDP that BBRv1 allows itself are just
-            // enough for the rate it measured last. If we keep sending a little
-            // more than the whole pipe carries, it measures less every time. The
-            // window only has to be large enough not to get in the way.
-            t.set_claim(t.claim().max(t.bw.get()));
-            t.set_w_cur(pkts(t.claim(), rtt / 2 * 3).max(CWND_MIN));
-            t.set_epoch_ms(now);
-            return;
-        }
-
-        if t.rival_ms() != 0 && greedy {
-            // It has paused to measure the RTT of an empty pipe, and allows itself
-            // twice that much in flight. Let it see one: keep the pipe full, but no
-            // queue. With ours in its measurement it would hold out for longer.
-            let w = pkts(t.claim().max(t.bw.get()), t.min_rtt_us + t.min_rtt_us / 16);
-
-            t.set_w_cur(w.max(CWND_MIN));
-            t.set_epoch_ms(now);
-            return;
-        }
-        if t.rival_ms() != 0 || t.dip_ms() != 0 {
-            // Hold as much in flight as BBRv1 does. Less, and it takes our share as
-            // well; its share only shrinks if we do not yield. While the pipe is
-            // idle this doubles the rate every other round.
-            let w = pkts(t.bw.get(), t.min_rtt_us.wrapping_mul(2)).max(CWND_MIN);
-
-            t.set_w_cur(w);
-            t.set_w_max(w);
-            t.set_epoch_ms(now.wrapping_sub(cubic_k(w)));
-            return;
-        }
-        if congested {
-            t.set_w_max(t.w_cur());
-            t.set_w_cur(((t.w_cur() as u64 * 7 / 10) as u32).max(CWND_MIN));
-            t.set_epoch_ms(now);
-            return;
-        }
-        let d = clamp(
-            ms as i64 + (rtt / MS) as i64 - cubic_k(t.w_max()) as i64,
-            -1_000_000,
-            1_000_000,
-        );
-        let w = t.w_max() as i64 + d * d * d / 2_500_000_000;
-        // 0.7 * w_max plus 0.53 packets per round trip
-        let reno = t.w_max() as u64 * 7 / 10 + div(ms as u64 * 530, rtt);
-        let most = t.w_cur().wrapping_add(t.w_cur() / 2);
-
-        t.set_w_cur(clamp(w.max(reno as i64), t.w_cur() as i64, most as i64) as u32);
+        t.app_limited = false;
+        t.blocked = false;
+        t.filled = false;
+        t.loss_shifted = false;
+        t.rto_seen = false;
+        t.ece = false;
+        t.settled = false;
     }
 
     fn end_round(&mut self, o: &mut Output) {
         let i = self.i;
-        let (state, sent) = (self.t.state(), self.t.sent_state());
+        let (state, sent) = (self.t.state, self.t.sent);
+        let min_rtt = self.t.min_rtt();
         let elapsed = self.now_us().wrapping_sub(self.t.round_us).max(1);
         let lost = i.lost.wrapping_sub(self.t.loss_lost);
         let n = lost
@@ -1198,7 +898,7 @@ impl Flow<'_> {
         let old_bw = self.t.bw.get();
         let has_rtt = self.t.round_rtt_us != NO_RTT;
         let queue = if has_rtt {
-            self.t.round_rtt_us.saturating_sub(self.t.min_rtt_us)
+            self.t.round_rtt_us.saturating_sub(min_rtt)
         } else {
             0
         };
@@ -1211,8 +911,6 @@ impl Flow<'_> {
                 old - old / 8 + spread / 8
             };
         }
-        let queue_target = self.queue_target_us();
-        let queued = queue > queue_target;
         let empty = has_rtt && queue <= self.empty_us();
         let t = &mut *self.t;
 
@@ -1220,87 +918,57 @@ impl Flow<'_> {
         // path is. Without any sign of a queue, take a run of losses for the one
         // event that it is.
         let mut test_kappa = kappa;
-        if empty && t.round_run_cnt != 0 && (state == State::Startup || t.early() != 0) {
+        if empty && t.round_run_cnt != 0 && (state == State::Startup || t.early) {
             test_kappa = kappa.max(kappa_of(t.round_run_pkts, t.round_run_cnt, p0));
         }
 
         let p = div((lost as u64) << LOSS_SCALE, n) as u32;
         let sent_bw = bandwidth(n, elapsed);
-        let mut excess = if t.rto_seen() != 0 {
-            false
-        } else if state == State::Compete || sent == State::Up {
-            // we do fill the queue, so any extra loss is ours
-            t.loss_exceeds(lost, n, test_kappa, 0, 1)
-        } else {
-            // the first rounds of Startup are small, demand more there
-            let least = if state == State::Startup { 8 } else { 2 };
-            t.loss_exceeds(lost, n, test_kappa, LOSS_THRESH, least)
-        };
+        // the first rounds of Startup are small, demand more there
+        let least = if state == State::Startup { 8 } else { 2 };
+        let excess = !t.rto_seen && t.loss_exceeds(lost, n, test_kappa, LOSS_THRESH, least);
         // The benefit of the doubt is for going on, not for the floor.
         let doubtful =
             excess || test_kappa != kappa && t.loss_exceeds(lost, n, kappa, LOSS_THRESH, 8);
-        let below = t.rto_seen() == 0
-            && part(p0, n)
-                > lost
-                    .wrapping_add(2)
-                    .wrapping_add(sigma(p0, n, t.p0_pkts, kappa).wrapping_mul(3) >> 4);
-
-        // One round of a slow path has too few packets to tell 5% from 15%. Many
-        // rounds do. Compete, which this round may belong to already, has its own data
-        // in the same place.
-        if sent == State::Cruise
-            && state != State::Compete
-            && t.rto_seen() == 0
-            && t.app_limited() == 0
-        {
-            if t.acc_pkts() > P0_MIN_PKTS.max(n.wrapping_mul(4)) {
-                t.set_acc_pkts(t.acc_pkts() >> 1);
-                t.set_acc_lost(t.acc_lost() >> 1);
-            }
-            t.set_acc_pkts(t.acc_pkts().wrapping_add(n));
-            t.set_acc_lost(t.acc_lost().wrapping_add(lost));
-            if !excess && t.loss_exceeds(t.acc_lost(), t.acc_pkts(), test_kappa, LOSS_THRESH, 2) {
-                let quarter = t.acc_pkts() / 4;
-
-                excess = true;
-                // let the next slow rounds have a say in the floor
-                if t.p0_pkts > quarter {
-                    t.p0_lost = div(t.p0_lost as u64 * quarter as u64, t.p0_pkts) as u32;
-                    t.p0_pkts = quarter.max(1);
-                }
-            }
-            if excess {
-                t.set_acc_pkts(0);
-                t.set_acc_lost(0);
-            }
-        }
-
-        // The queue left over from Startup is our own, not a competitor's.
-        if queued && sent != State::Startup && sent != State::Drain {
-            t.set_queued_cnt((t.queued_cnt() + 1).min(15));
-        } else {
-            t.set_queued_cnt(0);
-        }
+        let below = part(p0, n)
+            > lost
+                .wrapping_add(2)
+                .wrapping_add(sigma(p0, n, t.p0_pkts, kappa).wrapping_mul(3) >> 4);
 
         // Learn the floor only where our own rate cannot be the cause, and only
-        // with the queue really empty, not just below the target: a shallow buffer
-        // that several flows keep full never gets near the target, and its overflow
-        // would pass for random loss. Then all of them compensate for it, send
-        // more, lose more, and so on. Drain is slow, but what it sees lost was sent
-        // by Startup. A round that did not fill the pipe counts if it really was
-        // slow; otherwise every one of them could push the floor up by just under
-        // LOSS_THRESH.
-        let slowed = sent == State::Down || sent == State::CompeteDrain;
-        if empty && t.rto_seen() == 0 && t.ece() == 0 {
-            if slowed {
+        // with the queue really empty, not just short: a shallow buffer that several
+        // flows keep full never gets long, and its overflow would pass for random
+        // loss. Then all of them compensate for it, send more, lose more, and so
+        // on. Drain is slow, but what it sees lost was sent by Startup. A round
+        // that did not fill the pipe counts if it really was slow; otherwise every
+        // one of them could push the floor up by just under LOSS_THRESH.
+        let copied = i.copies.wrapping_sub(t.round_copies);
+        t.round_copies = i.copies;
+        t.copies_bw = if t.copies_seen {
+            0 // those of new data come when there is nothing else to do
+        } else {
+            t.copies_bw - t.copies_bw / 4 + bandwidth(copied, elapsed) / 4
+        };
+        // Only believe good news if copies on a full path have added to the loss, or if
+        // we lost much more in the round before: what was retransmitted then may have
+        // got lost as well. What counts are copies that were sent in the same round as
+        // what is ACKed now.
+        let own = (t.own_loss || t.excess && t.last_loss / 2 > p) && lost > part(p0, n);
+        t.last_loss = p;
+        // In Down there are only copies while the path has room for them, see ack().
+        t.own_loss = t.filled && copied > n / 16 && state != State::Down;
+        if empty && !t.rto_seen && !t.ece && !own {
+            if sent == State::Down {
                 t.update_p0(lost, n, excess || below);
             } else if !doubtful
                 && (sent == State::Startup
-                    || t.app_limited() != 0 && sent != State::Up && sent_bw < old_bw / 4 * 3)
+                    || (t.app_limited || t.blocked)
+                        && sent != State::Up
+                        && sent_bw < old_bw / 4 * 3)
             {
                 t.update_p0(lost, n, false);
             }
-        } else if slowed {
+        } else if sent == State::Down {
             // Could not check. A floor that is never confirmed fades, so that a
             // wrong one cannot keep the queue full for good.
             t.p0_pkts -= t.p0_pkts / 8;
@@ -1310,9 +978,7 @@ impl Flow<'_> {
         // Bandwidth sample. Compensate confirmed random loss only: the floor minus
         // its standard error, and at most 7/8 of it. With full compensation every
         // sending rate above the capacity sustains itself, because the overflow it
-        // causes, once taken for random, is made up for. Several flows in a shallow
-        // buffer do take it for random, since the loss hardly drops when just one
-        // of them slows down.
+        // causes, once taken for random, is made up for.
         let mut margin = p0 / 8;
         if t.p0_pkts != 0 {
             let error = (sigma(p0, t.p0_pkts, 0, kappa) as u64) << (LOSS_SCALE - 4);
@@ -1321,7 +987,7 @@ impl Flow<'_> {
         let mut comp = p.min(p0.saturating_sub(margin));
         // Below 1 ms a single TSO burst overflows a small buffer at any rate, so
         // what is left after slowing down is not random.
-        if t.min_rtt_us < MS {
+        if min_rtt < MS {
             comp = 0;
         }
         let raw = bandwidth(i.delivered.wrapping_sub(t.round_delivered), elapsed);
@@ -1329,72 +995,82 @@ impl Flow<'_> {
             (raw as u64) << LOSS_SCALE,
             LOSS_UNIT.wrapping_sub(comp),
         ));
-        if state == State::Compete && t.up_streak() != 0 {
-            t.set_up_streak(t.up_streak() - 1); // see watch_rival()
-        } else if t.app_limited() == 0 || bw >= old_bw {
+        if !t.app_limited || bw >= old_bw {
             t.bw.update(BW_ROUNDS, t.round_cnt, bw.max(1));
+        }
+
+        // A policer lets a burst through and then nothing more; ACKs that come in
+        // bunches look like a fast path. The loss tells.
+        t.excess = excess;
+        t.watch_order(p, n, i.late);
+        if sent != State::Down {
+            t.boost = if excess {
+                (t.boost / 4 * 3).max(32)
+            } else {
+                (t.boost + 16).min(256)
+            };
         }
 
         let r = Round {
             n,
-            lost,
-            p0,
             p,
             queue,
-            queue_target,
-            queued,
             empty,
-            excess,
-            congested: excess || t.ece() != 0,
+            congested: excess || t.ece,
             bw,
             old_bw,
-            elapsed,
         };
+        if !self.t.rto_seen {
+            self.plan_repeats(
+                i.delivered.wrapping_sub(self.t.round_delivered),
+                elapsed,
+                lost,
+                p,
+                queue,
+            );
+        }
         let next = match state {
             State::Startup => self.after_startup(&r),
-            State::Drain | State::ProbeRtt => state, // left from ack()
+            State::Drain => state, // left from ack()
             State::Up | State::Down | State::Cruise => self.after_cruise(&r),
-            State::Compete => self.after_compete(&r),
-            State::CompeteDrain => self.after_compete_drain(&r),
         };
 
+        let waiting = self.waiting();
         let t = &*self.t;
+        // An exact 0 would say that there is no news.
+        if !t.full && !t.rto_seen {
+            o.loss = t.loss.max(1);
+        }
         o.traced = 1;
         o.trace = Trace {
-            delivered: i.delivered.wrapping_sub(t.round_delivered),
-            state: state as u32,
             sent_state: sent as u32,
             sample: bw,
             bw: t.bw.get(),
             loss: p,
             p0: t.p0(),
-            p0_pkts: t.p0_pkts,
-            kappa,
             rtt_us: t.round_rtt_us,
-            min_rtt_us: t.min_rtt_us,
-            w_cur: t.w_cur(),
-            queued,
-            empty,
-            excess,
-            app_limited: t.app_limited() != 0,
-            rto: t.rto_seen() != 0,
-            rival: state == State::Compete && t.rival_ms() != 0,
+            min_rtt_us: t.min_rtt(),
+            want: t.want,
+            room: t.room,
+            waiting: waiting as u32,
+            app_limited: (t.app_limited || t.blocked) as u32,
         };
         self.start_round(next);
     }
 
     fn after_startup(&mut self, r: &Round) -> State {
+        let min_rtt = self.t.min_rtt();
         let t = &mut *self.t;
 
-        if !r.congested && (t.app_limited() != 0 || t.rto_seen() != 0) {
+        if !r.congested && (t.app_limited || t.blocked || t.rto_seen) {
             return State::Startup; // did not send enough to learn anything
         }
-        let grew = r.bw >= (t.full_bw() / 4).wrapping_mul(5);
+        let grew = r.bw >= (t.full_bw / 4).wrapping_mul(5);
         if grew {
-            t.set_full_bw(r.bw.max(1));
-            t.set_full_bw_cnt(0);
+            t.full_bw = r.bw.max(1);
+            t.full_bw_cnt = 0;
         } else {
-            t.set_full_bw_cnt(t.full_bw_cnt() + 1);
+            t.full_bw_cnt += 1;
         }
         // Leave when the rate has stopped growing for three rounds, like BBR, or
         // sooner if there is a queue or the loss that three times the capacity
@@ -1402,331 +1078,77 @@ impl Flow<'_> {
         // does, something else stalled us; and if it still grows in spite of the
         // loss, the pipe is not full. Loss and rate of a small round are mostly
         // chance, and leaving at a hundredth of the capacity is hard to make up for.
-        let held = r.bw >= t.full_bw() / 4 * 3 && r.n >= STARTUP_LOSS_PKTS;
-        let full = t.ece() != 0
+        let held = r.bw >= t.full_bw / 4 * 3 && r.n >= STARTUP_LOSS_PKTS;
+        let full = t.ece
             || r.congested
                 && !grew
-                && (!r.empty || t.full_bw_cnt() == 2 || held && r.p > LOSS_UNIT / 4);
-        if !full && t.full_bw_cnt() < 3 {
+                && (!r.empty || t.full_bw_cnt == 2 || held && r.p > LOSS_UNIT / 4);
+        if !full && t.full_bw_cnt < 3 {
             return State::Startup;
         }
-        t.reset_bw(r.bw.max(t.full_bw()));
-        t.set_acc_pkts(0);
-        let few = r.n < STARTUP_LOSS_PKTS && r.calm(t.min_rtt_us);
-        t.set_early((t.full_bw_cnt() < 3 && r.empty || few) as u32);
-        t.set_full_bw_cnt(0);
+        t.reset_bw(r.bw.max(t.full_bw));
+        let few = r.n < STARTUP_LOSS_PKTS && r.calm(min_rtt);
+        t.early = t.full_bw_cnt < 3 && r.empty || few;
+        if t.full_bw_cnt == 3 && !few {
+            t.checks = 0;
+        }
+        t.full_bw_cnt = 0;
         State::Drain
     }
 
     /// Up, Down and Cruise. The default walk is Up, Down, some rounds of Cruise.
     fn after_cruise(&mut self, r: &Round) -> State {
-        let (state, sent) = (self.t.state(), self.t.sent_state());
-        let has_rtt = self.t.round_rtt_us != NO_RTT;
-        let jitter = self.jitter_us() != 0;
+        let state = self.t.state;
+        let bdp = pkts(self.t.bw.get(), self.t.min_rtt());
+        let rounds = self.random(3, 7);
+        let long = clamp(self.t.min_rtt() / 4, 8 * MS, 60 * MS).wrapping_add(self.jitter_us());
         let t = &mut *self.t;
 
         // stop doubting once a queue or enough data was seen
-        if sent != State::Startup
-            && sent != State::Drain
-            && (!r.calm(t.min_rtt_us) && has_rtt || t.p0_pkts > 200)
+        if t.sent != State::Startup
+            && t.sent != State::Drain
+            && (!r.calm(t.min_rtt()) && t.round_rtt_us != NO_RTT || t.p0_pkts > 200)
         {
-            t.set_early(0);
+            t.early = false;
         }
-        if sent == State::Down && has_rtt {
-            // A queue that we cannot empty matters if packets get lost and we
-            // cannot tell whether it is the reason.
-            if r.empty || r.lost == 0 && t.acc_lost() == 0 {
-                t.set_full_bw_cnt(0);
-            } else {
-                if t.full_bw_cnt() == 0 && !t.testing() && t.queued_cnt() <= 1 {
-                    t.set_undo_bw(r.old_bw);
-                }
-                t.set_full_bw_cnt(t.full_bw_cnt() + 1);
-            }
+        if t.sent == State::Down && state != State::Down && t.round_rtt_us != NO_RTT {
+            t.stuck = if r.queue > long { t.stuck + 1 } else { 0 };
         }
-        // Yielding has a limit. If we are down to half and the queue still stands,
-        // it is not ours; going further down only makes a present of our share.
-        if t.queued_cnt() >= QUEUED_ROUNDS
-            || t.full_bw_cnt() == 3
-            || t.queued_cnt() >= 3 && t.app_limited() == 0 && r.bw < t.undo_bw() / 2
-        {
-            t.set_full_bw_cnt(0);
-            self.enter_compete();
-            return State::Compete;
-        }
-        // A policer has no queue. When its tokens run out, is it that we send too
-        // much, or does somebody else take them? If it is only us, all of our
-        // connections together still get as much as before.
-        let (rate, usual) = (self.i.path_rate, self.i.path_usual);
-        if self.i.greedy
-            && sent == State::Cruise
-            && r.excess
-            && r.empty
-            && t.ece() == 0
-            && t.app_limited() == 0
-            && rate != 0
-            && rate < usual / 4 * 3
-        {
-            let claim = sat32(div(t.bw.get() as u64 * usual as u64, rate));
-
-            self.enter_compete();
-            self.t.set_claim(claim);
-            self.t.set_rival_ms(RIVAL_GREEDY_MS);
-            return State::Compete;
-        }
-        if t.queued_cnt() == 1 && !t.testing() {
-            t.set_undo_bw(r.old_bw);
-        }
-
-        let mut next = state;
-        if state == State::Up {
-            next = State::Down;
-        } else if state == State::Down {
-            next = State::Cruise;
-            self.plan_cruise();
-        } else if t.rounds_left() <= 1 {
-            next = State::Up;
-        } else {
-            t.set_rounds_left(t.rounds_left() - 1);
-            // Not filling the pipe: probe with the data there is
-            if t.app_limited() != 0 && !r.queued {
-                next = State::Up;
-            }
-        }
-        let t = &mut *self.t;
-
-        if sent == State::Up {
+        if t.sent == State::Up {
             // What did probing 25% faster show?
-            if r.congested {
-                if t.early() == 0 {
-                    t.set_up_backoff((t.up_backoff() + 1).min(3));
-                }
-                t.set_up_streak(0);
-            } else if !r.queued && r.bw > (r.old_bw / 10).wrapping_mul(11) {
+            if r.bw > (r.old_bw / 10).wrapping_mul(11) {
                 // It paid off, go again. After three times in a row the path has
-                // clearly changed; once may just mean that a competitor stepped
-                // back.
-                t.set_up_backoff(0);
-                t.set_up_streak(t.up_streak() + 1);
-                if t.up_streak() == 3 || t.early() != 0 {
+                // clearly changed.
+                t.up_streak += 1;
+                if t.up_streak == 3 || t.early || t.checks != 0 {
+                    t.checks = t.checks.saturating_sub(1);
                     t.enter_startup();
-                    next = State::Startup;
-                } else {
-                    next = State::Up;
+                    return State::Startup;
                 }
-            } else {
-                t.set_up_backoff(0);
-                t.set_up_streak(0);
+                return State::Up;
             }
-            t.set_trial(Trial::None);
-            return next;
+            t.up_streak = 0;
+            t.checks = 0;
         }
-        if sent == State::Down && t.testing() {
-            // We slowed down, the queue is empty and the loss is still there: it
-            // was never ours. Take the cut back, if there was one.
-            if r.excess && r.empty && t.undo_bw() != 0 {
-                t.reset_bw(t.undo_bw());
-                t.set_trial(Trial::None);
-            } else {
-                t.set_trial(Trial::Suspect);
-            }
-            return next;
-        }
-        if t.trial() == Trial::Started {
-            t.set_trial(Trial::Slow);
-            if !r.queued {
-                return next;
-            }
-        }
-
-        // an app limited sample says nothing about the path
-        let measured = if t.app_limited() != 0 {
-            r.bw.max(r.old_bw)
-        } else {
-            r.bw
-        };
-        // One noisy sample must not take away half of B, unless the queue shows
-        // that it is true.
-        let least = if r.queue < r.queue_target.wrapping_mul(2) {
-            r.old_bw / 16 * 13
-        } else {
-            0
-        };
-        if r.queued {
-            t.reset_bw((measured.max(least) / 10).wrapping_mul(9));
-        } else if sent == State::Down && t.full_bw_cnt() != 0 {
-            // Below the target, but it should be empty now: a shallow buffer that
-            // is kept full.
-            t.reset_bw((r.old_bw / 10).wrapping_mul(9));
-        } else if r.congested && sent == State::Cruise {
-            // Loss without a queue: a shallow buffer, a policer or a new random loss
-            // level. Slow down and see.
-            //
-            // With jitter it may be just a burst: every retransmission makes the
-            // peer drop what was sent before and arrives later, because its time
-            // stamp is older. A burst is over by the time we have slowed down, so
-            // that the loss went away proves nothing. Then B is too high only if
-            // the loss is back soon after we return to it.
-            t.set_undo_bw(r.old_bw);
-            if !jitter || t.trial() == Trial::Suspect || t.ece() != 0 {
-                // Whoever goes down further than it has to at a token bucket leaves
-                // the tokens to others.
-                let twentieths = if self.i.greedy && t.ece() == 0 {
-                    19
-                } else {
-                    18
-                };
-
-                t.reset_bw((measured.max(least) / 20).wrapping_mul(twentieths));
-            }
-            t.set_trial(Trial::Started);
-            next = State::Down;
-        }
-        next
-    }
-
-    fn after_compete(&mut self, r: &Round) -> State {
-        if self.t.sent_state() == State::Compete {
-            let had_rival = self.t.rival_ms() != 0;
-            let mut congested = r.congested;
-            // Fighting for the tokens of a policer, but a policer has no queue. So
-            // it was no policer: the random loss went up, or the pipe got slower.
-            let mistaken = had_rival && r.queued && self.t.q_high() < r.queue_target;
-
-            if mistaken {
-                self.t.set_rival_ms(0);
-                self.t.set_dip_ms(0);
-            } else if self.t.round_rtt_us != NO_RTT {
-                self.watch_rival(r.queue, r.bw, r.elapsed / MS, r.old_bw);
-            }
-            if had_rival && self.t.rival_ms() == 0 {
-                // back to CUBIC, which keeps W_max where the claim was
-                let w = self.t.w_cur();
-
-                self.t.set_w_max(w);
-                self.t.set_epoch_ms(self.now_ms().wrapping_sub(cubic_k(w)));
-            }
-            // We made room only just now, and with this much buffer CUBIC would
-            // need far longer to fill it again. So somebody else causes this loss;
-            // do not pay twice.
-            if self.t.ece() == 0
-                && r.queue >= self.t.min_rtt_us / 4
-                && self.now_ms().wrapping_sub(self.t.epoch_ms()) < self.srtt().wrapping_mul(8) / MS
-            {
-                congested = false;
-            }
-            // Without a queue nothing overflows, so this loss is not ours either.
-            if self.t.ece() == 0 && r.empty {
-                congested = false;
-            }
-            // Standing one's ground must not cost everybody too much. The overflow
-            // when the rival returns is short, but if it goes on, it was no rival
-            // or not worth it.
-            let t = &mut *self.t;
-            let greedy = self.i.greedy && t.rival_ms() != 0;
-            let limit = LOSS_UNIT / if greedy { 2 } else { 5 };
-            if greedy && t.dip_ms() == 0 && t.up_streak() == 0 {
-                let claim = t.claim();
-
-                if r.p > r.p0 + LOSS_UNIT / 6 {
-                    // Too expensive. Without a queue, it is likely that there are
-                    // fewer tokens now, so be quick.
-                    let less = if r.empty {
-                        part(r.p - r.p0 - LOSS_UNIT / 6, claim) / 2
-                    } else {
-                        0
-                    };
-
-                    t.set_claim(claim - less.max(claim / 64));
-                } else if r.bw >= claim / 16 * 15 {
-                    t.set_claim(claim.saturating_add(claim / 32)); // we get it: more
+        match state {
+            State::Up => State::Down,
+            State::Down => {
+                // Down also is for min_rtt: go on until our own queue is gone.
+                if self.i.in_flight > bdp.wrapping_add(bdp / 8) && t.rounds_left != 0 {
+                    t.rounds_left -= 1;
+                    return State::Down;
                 }
+                t.rounds_left = rounds;
+                State::Cruise
             }
-            if !r.excess || t.up_streak() != 0 || r.p <= r.p0 + limit {
-                t.set_full_bw_cnt(0);
-            } else {
-                t.set_full_bw_cnt(t.full_bw_cnt() + 1);
-                if t.full_bw_cnt() == 3 {
-                    if self.i.greedy && t.rival_ms() != 0 {
-                        // The pipe got smaller, or there are several of us.
-                        let less = (t.claim() / 4 * 3).max(r.bw);
-
-                        t.set_claim(less);
-                        t.reset_bw(r.bw);
-                    } else {
-                        t.set_rival_ms(0);
-                    }
-                    t.set_full_bw_cnt(0);
-                }
+            _ if t.rounds_left <= 1 => {
+                t.rounds_left = 2;
+                State::Up
             }
-            self.compete_round(congested);
-
-            let t = &mut *self.t;
-            if t.rival_ms() != 0 {
-                // Looking whether the queue is still there would only give our
-                // share away.
-                t.set_rounds_left(2);
-                return State::Compete;
+            _ => {
+                t.rounds_left -= 1;
+                State::Cruise
             }
-            if had_rival || r.empty && t.dip_ms() == 0 {
-                if had_rival && !mistaken && self.i.greedy {
-                    t.set_up_backoff(3); // see after_compete_drain()
-                }
-                t.set_rounds_left(1); // gone? look now
-            } else if t.dip_ms() != 0 && t.rounds_left() <= 1 {
-                t.set_rounds_left(2); // first see it through
-            }
-        }
-        let t = &mut *self.t;
-        if t.rounds_left() <= 1 {
-            t.set_rounds_left(2);
-            State::CompeteDrain
-        } else {
-            t.set_rounds_left(t.rounds_left() - 1);
-            State::Compete
-        }
-    }
-
-    fn after_compete_drain(&mut self, r: &Round) -> State {
-        let t = &mut *self.t;
-
-        if t.sent_state() != State::CompeteDrain {
-            return State::CompeteDrain;
-        }
-        t.set_rounds_left(t.rounds_left().wrapping_sub(1));
-        if t.rounds_left() != 0 {
-            return State::CompeteDrain;
-        }
-        if t.round_rtt_us != NO_RTT && t.queue_gone(r.queue) {
-            // Gone altogether. Did they leave, or do we just meet the pause of a
-            // rival? Go back and watch as long as it stays empty. If it was our own
-            // queue, it returns at once; then come here again and believe it.
-            t.set_dip_ms(1);
-            t.set_rounds_left(2); // one was sent by the drain
-            return State::Compete;
-        }
-        t.set_dip_ms(0);
-        if !r.queued {
-            t.set_acc_pkts(0);
-            t.set_acc_lost(0);
-            t.set_undo_bw(0);
-            t.set_up_backoff(0);
-            t.set_up_streak(0);
-            t.set_full_bw_cnt(0);
-            self.plan_cruise();
-            State::Cruise
-        } else {
-            // Still there. Each look costs throughput, so look less often. A rival
-            // that we pushed aside is too small for its pauses to show, so the
-            // queue has to do as evidence.
-            if t.up_backoff() == 3 {
-                t.set_rival_ms(RIVAL_MS);
-                t.set_claim(t.bw.get());
-                t.set_q_high(r.queue); // it has a queue, so it is no policer
-            }
-            t.set_up_backoff(2);
-            self.plan_compete();
-            State::Compete
         }
     }
 
@@ -1734,6 +1156,7 @@ impl Flow<'_> {
     /// the end of the round a long path would already have overflowed its buffer.
     fn check_startup_queue(&mut self) {
         let now = self.now_us() | 1;
+        let min_rtt = self.t.min_rtt();
         let i = self.i;
         let t = &mut *self.t;
 
@@ -1742,21 +1165,21 @@ impl Flow<'_> {
         }
         let noise = (i.mdev_us >> 1).min(i.srtt_us >> 6);
         // With jitter hardly any packet gets near the minimum of the path.
-        let target = clamp(t.min_rtt_us / 8, 4 * MS, 16 * MS)
+        let target = clamp(min_rtt / 8, 4 * MS, 16 * MS)
             .wrapping_add(noise)
             .wrapping_add(t.spread_us);
-        if i.rtt_us - t.min_rtt_us as i64 <= target as i64 {
-            t.set_queue_us(0);
+        if i.rtt_us - min_rtt as i64 <= target as i64 {
+            t.queue_us = 0;
             return;
         }
-        if t.queue_us() == 0 {
-            t.set_queue_us(now);
-            t.set_queue_delivered(i.delivered);
+        if t.queue_us == 0 {
+            t.queue_us = now;
+            t.queue_delivered = i.delivered;
             return;
         }
-        let us = now.wrapping_sub(t.queue_us());
-        let n = i.delivered.wrapping_sub(t.queue_delivered());
-        if us < (t.min_rtt_us / 8).max(10 * MS) || n < 64 {
+        let us = now.wrapping_sub(t.queue_us);
+        let n = i.delivered.wrapping_sub(t.queue_delivered);
+        if us < (min_rtt / 8).max(10 * MS) || n < 64 {
             return;
         }
         let bw = sat32(div(
@@ -1767,70 +1190,242 @@ impl Flow<'_> {
         // rate is still growing, so the pipe is not full and this is jitter. And if
         // they arrive much slower, we are stalled, by the receive window say.
         if bw / 6 * 5 > t.bw.get() || bw < t.bw.get() / 4 * 3 {
-            t.set_queue_us(now);
-            t.set_queue_delivered(i.delivered);
+            t.queue_us = now;
+            t.queue_delivered = i.delivered;
             return;
         }
         t.reset_bw(bw);
-        t.set_full_bw_cnt(0);
-        t.set_acc_pkts(0);
+        t.full_bw_cnt = 0;
         self.start_round(State::Drain);
     }
 
+    /* ---- copies ---- */
+
+    /// How many copies does a retransmission need? With a window of several round
+    /// trips there is time to try again and again before anybody has to wait. How
+    /// often, on average, would a packet get lost too many times in a window?
+    fn again_needed(&self) -> u32 {
+        let t = &*self.t;
+        let most = self.i.extra;
+        let trips = self.i.window / pkts(t.peak_bw, self.srtt()).max(1);
+
+        if trips < 2 {
+            return most;
+        }
+        // lost at first, and then every time with all of its copies
+        let mut copies = 0;
+        while copies < most {
+            let mut left = (self.i.window.min(1 << 20) as u64) << 8;
+            for _ in 0..(1 + (trips.min(8) - 1) * (1 + copies)).min(24) {
+                left = (left * t.loss as u64) >> LOSS_SCALE;
+            }
+            if left < 256 / 10 {
+                break;
+            }
+            copies += 1;
+        }
+        copies
+    }
+
+    /// How fast do packets arrive while they do? If we send faster than the path can
+    /// carry, that is its capacity, and otherwise it is at least that much.
+    fn watch_bursts(&mut self) {
+        let now = self.now_us();
+        let span = clamp(self.srtt() / 16, 8 * MS, 20 * MS);
+        let arrived = self.i.delivered.wrapping_add(self.i.dups);
+        let t = &mut *self.t;
+        let us = now.wrapping_sub(t.burst_us);
+
+        if us < span {
+            return;
+        }
+        if us < span * 2 {
+            let bw = bandwidth(arrived.wrapping_sub(t.burst_arrived), us);
+            t.burst_bw = t.burst_bw.max(bw);
+        }
+        t.burst_us = now;
+        t.burst_arrived = arrived;
+    }
+
+    /// How many copies does it take, and does the path have room for them?
+    ///
+    /// Copies hide how much gets lost, but we do not need to know. Holes that are
+    /// left tell that there were not enough. If there are none for a long time, there
+    /// may have been too many.
+    fn plan_repeats(&mut self, n: u32, us: u32, holes: u32, p: u32, queue: u32) {
+        let rate = bandwidth(n, us);
+        let long = clamp(self.t.min_rtt() / 5, 15 * MS, 60 * MS).wrapping_add(self.jitter_us());
+        let (waiting, most) = (self.waiting(), self.i.extra * COPY_UNIT);
+        let window = self.i.window.min(1 << 20);
+        let ideal = bandwidth(window, self.srtt().max(1));
+        let t = &mut *self.t;
+
+        // in packets sent, not arrived
+        t.burst_bw = sat32(div(
+            (t.burst_bw as u64) << LOSS_SCALE,
+            LOSS_UNIT - t.p0().min(P0_MAX),
+        ));
+        let old = t.peak_bw;
+        t.peak_bw = if t.burst_bw > old {
+            old / 2 + t.burst_bw / 2
+        } else if t.tried[1] {
+            old - old / 8 + t.burst_bw / 8
+        } else {
+            // we did not send any faster, so that says nothing
+            old - old / 64
+        };
+        t.tried = [false, t.tried[0]];
+        t.burst_bw = 0;
+        if !t.full {
+            t.rate = if t.rate == 0 {
+                rate
+            } else {
+                t.rate - t.rate / 8 + rate / 8
+            };
+        }
+        t.lossy |= holes != 0;
+        if !t.full {
+            t.loss = t.loss - t.loss / 8 + p / 8;
+            // what leaves a hole in one of four windows
+            let mut left = (window as u64 * t.loss as u64) >> LOSS_SCALE << 8;
+            t.want = 0;
+            while left > 64 && t.want < most {
+                left = (left * t.loss as u64) >> LOSS_SCALE;
+                t.want += COPY_UNIT;
+            }
+        } else if holes > 1 {
+            t.want += COPY_UNIT / 2;
+        } else if holes != 0 {
+            t.want += COPY_UNIT / 4;
+        } else {
+            t.want -= t.want.min(4);
+        }
+        t.want = t.want.min(most);
+
+        // With copies of everything, the window is on its way all the time, as far as
+        // the path can carry that many times as much. Without, there is a hole to
+        // wait for in about every window, which takes another round trip.
+        let full = div(
+            t.peak_bw as u64 / 10 * 9 * COPY_UNIT as u64,
+            COPY_UNIT + t.want,
+        )
+        .min(ideal as u64);
+        let holes = part(t.loss, window);
+        let model = sat32(ideal as u64 - div(ideal as u64 / 20 * 11 * holes as u64, holes + 1));
+        t.room = sat32(div(full * 256, t.rate.max(model).max(1)));
+
+        t.queued = if queue > long { t.queued + 1 } else { 0 };
+
+        // The path may have less room than it seems, others may want it as well. So
+        // see whether it really makes us faster.
+        if t.full {
+            t.trial_rounds += 1;
+            if t.trial_rounds > 2 {
+                t.trial_pkts = t.trial_pkts.wrapping_add(n);
+                t.trial_us = t.trial_us.wrapping_add(us);
+            }
+            let mut good = t.queued < 3;
+            if window / 10 * 9 > t.trial_window {
+                // still growing: too early to tell
+                t.trial_window = window;
+                t.trial_rounds = 0;
+                t.trial_pkts = 0;
+                t.trial_us = 0;
+            } else if t.trial_rounds == 12 {
+                let got = bandwidth(t.trial_pkts, t.trial_us);
+                good = got / 11 * 10 > t.rate && got > model;
+                t.trial_rounds = 2;
+                t.trial_pkts = 0;
+                t.trial_us = 0;
+                if good {
+                    t.next_pause = 48;
+                }
+            }
+            if !waiting || t.want < COPY_UNIT / 2 {
+                t.full = false;
+            } else if !good {
+                t.full = false;
+                t.pause = t.next_pause;
+                t.next_pause = (t.next_pause * 2).min(1024);
+            }
+        } else if t.pause != 0 {
+            t.pause -= 1;
+        } else if !waiting || t.want < COPY_UNIT / 2 || t.queued != 0 {
+            t.search = 0;
+        } else if t.room <= 330 {
+            // Not enough, as far as we know. But we may never have sent any faster:
+            // so do that for a few rounds, and longer if it helps.
+            if t.search_pause != 0 {
+                t.search_pause -= 1;
+            } else if t.search != 0 && t.excess {
+                // that was all, a policer maybe
+                t.search = 0;
+                t.search_pause = 512;
+            } else if t.search == 0 || t.peak_bw / 5 * 4 > t.search_bw {
+                t.search = 6;
+                t.search_bw = t.peak_bw;
+            } else {
+                t.search -= 1;
+                if t.search == 0 {
+                    t.search_pause = 64;
+                }
+            }
+        } else {
+            t.search = 0;
+            t.full = true;
+            t.trial_window = window;
+            t.trial_rounds = 0;
+            t.trial_pkts = 0;
+            t.trial_us = 0;
+        }
+    }
+
+    /* ---- entry points ---- */
+
     fn update_min_rtt(&mut self) {
+        let now = self.now_ms();
         let i = self.i;
         let t = &mut *self.t;
-        let competing = matches!(t.state(), State::Compete | State::CompeteDrain);
 
         if i.rtt_us < 0 {
             return;
         }
         let rtt = (i.rtt_us as u32).max(1);
         t.round_rtt_us = t.round_rtt_us.min(rtt);
-        if rtt <= t.min_rtt_us {
-            t.min_rtt_us = rtt;
-            t.min_rtt_stamp = i.jiffies;
-        } else if rtt - t.min_rtt_us <= t.min_rtt_us / 32 {
-            t.min_rtt_stamp = i.jiffies; // still valid
-        } else if competing
-            && after(
-                i.jiffies,
-                t.min_rtt_stamp
-                    .wrapping_add(i.hz.wrapping_mul(MIN_RTT_WIN_MAX_SECS)),
-            )
-        {
-            t.min_rtt_us = t.round_rtt_us;
-            t.min_rtt_stamp = i.jiffies;
+        if now.wrapping_sub(t.min_rtt_ms) >= MIN_RTT_WIN_SECS * 1000 {
+            t.min_rtt_us = [rtt, t.min_rtt_us[0]];
+            t.min_rtt_ms = now;
         }
+        t.min_rtt_us[0] = t.min_rtt_us[0].min(rtt);
     }
 
     fn ack(&mut self, o: &mut Output) {
         let i = self.i;
 
         o.traced = 0;
+        o.loss = 0;
         self.update_min_rtt();
+        self.watch_bursts();
+        if i.window_full {
+            self.t.waiting_ms = self.now_ms().max(1);
+        }
 
         let now = self.now_us();
+        let min_rtt = self.t.min_rtt();
         let t = &mut *self.t;
-        // Blocked on the peer's receive window or on our send buffer is as good as
-        // app limited: the round does not show what the path can carry.
-        if i.app_limited || i.blocked {
-            t.set_app_limited(1);
-        }
+        t.app_limited |= i.app_limited;
+        t.blocked |= i.blocked;
         if i.losses > 0 && t.round_run_pkts < 0x7000 {
-            t.round_run_pkts += i.losses.min(0x0fff) as u16;
-            t.round_run_cnt = t.round_run_cnt.wrapping_add(1);
+            t.round_run_pkts += i.losses.min(0x0fff) as u32;
+            t.round_run_cnt += 1;
         }
 
         let elapsed = now.wrapping_sub(t.round_us);
         // RACK may wait min_rtt / 4 before it declares a loss, so losses of the Up
-        // round still trickle in now. Keep them out of the floor.
-        if t.sent_state() == State::Down
-            && t.loss_shifted() == 0
-            && t.rto_seen() == 0
-            && elapsed > t.min_rtt_us / 4
-        {
-            t.set_loss_shifted(1);
+        // round still come in now, maybe all of them at once when its timer expires.
+        // Keep them out of the floor.
+        if t.sent == State::Down && !t.loss_shifted && !t.rto_seen && elapsed > min_rtt / 2 {
+            t.loss_shifted = true;
             t.loss_delivered = i.delivered;
             t.loss_lost = i.lost;
             t.round_run_pkts = 0;
@@ -1841,77 +1436,97 @@ impl Flow<'_> {
             self.sample(elapsed, o);
         }
 
-        let t = &mut *self.t;
-        match t.state() {
-            State::Drain => {
-                if i.in_flight <= pkts(t.bw.get(), t.min_rtt_us) {
-                    t.set_undo_bw(0);
-                    let early = t.early() != 0;
-                    self.plan_cruise();
-                    if early {
-                        self.t.set_rounds_left(1); // find out soon
-                    }
-                    self.start_round(State::Cruise);
-                }
-            }
-            State::ProbeRtt => {
-                if t.sent_state() == State::ProbeRtt
-                    && now.wrapping_sub(t.queue_us()) > PROBE_RTT_US
-                {
-                    if t.round_rtt_us != NO_RTT {
-                        t.min_rtt_us = t.round_rtt_us;
-                    }
-                    t.min_rtt_stamp = i.jiffies;
-                    t.set_undo_bw(0);
-                    self.plan_cruise();
-                    self.start_round(State::Cruise);
-                }
-            }
-            State::Cruise => {
-                // Down normally refreshes min_rtt. If it did not for 10 s, others
-                // keep the queue up: drain harder, as BBR does.
-                let window = i.hz.wrapping_mul(MIN_RTT_WIN_SECS);
-                if after(i.jiffies, t.min_rtt_stamp.wrapping_add(window)) {
-                    t.set_queue_us(now);
-                    self.start_round(State::ProbeRtt);
-                }
-            }
-            _ => (),
+        if self.t.state == State::Drain && i.in_flight <= pkts(self.t.bw.get(), min_rtt) {
+            self.t.rounds_left = if self.t.early || self.t.checks != 0 {
+                1
+            } else {
+                self.random(3, 7)
+            };
+            self.start_round(State::Cruise);
         }
 
-        let state = self.t.state();
-        let mut gain = state.pacing_gain();
-        let bw = if state != State::Compete {
-            self.t.bw.get()
-        } else if i.greedy && self.t.rival_ms() != 0 && self.t.dip_ms() == 0 {
-            // The further the rival keeps us from what we claim, the harder.
-            let (claim, got) = (self.t.claim(), self.t.bw.get());
-            if got < claim / 8 * 7 {
-                gain = GAIN_UNIT / 4 * 5;
-            } else if got < claim {
-                gain = GAIN_UNIT / 10 * 11;
+        // When the window is the limit it also keeps us from sending too much, and
+        // what matters is to fill it as soon as it opens.
+        let waiting = self.waiting();
+        let mut gain = self.gain();
+        let mut bw = self.t.bw.get();
+        // Is there less on its way than what the path holds?
+        let gap = i.in_flight < pkts(self.t.peak_bw, min_rtt) / 4 * 3;
+        self.t.filled |= !gap;
+        let probe = self.t.state == State::Up || self.t.search != 0;
+        if self.waited(3) && (gap || probe) && self.t.state != State::Down {
+            // 25% more than what ever got through: if that is not the capacity yet,
+            // it will be more next time. But if we never sent any faster, all that
+            // ever got through is what we sent. So take a bigger step when probing.
+            let t = &*self.t;
+            let step = if probe {
+                GAIN_UNIT * 2
             } else {
-                gain = GAIN_UNIT;
+                GAIN_UNIT / 4 * 5
+            };
+            let burst = ((t.peak_bw as u64 * t.boost as u64) >> 8) as u32;
+            if burst as u64 * step as u64 > bw as u64 * gain as u64 {
+                bw = burst;
+                gain = step;
+                self.t.tried[0] |= burst > self.t.peak_bw / 8 * 7;
             }
-            claim
-        } else {
-            bandwidth(self.t.w_cur(), self.srtt().max(1))
-        };
+        }
+        // Copies of retransmissions take their share of the path, too.
+        if self.t.state != State::Startup {
+            bw = bw.saturating_sub(self.t.copies_bw).max(bw / 2);
+        }
         o.pacing_rate = self.pacing_rate(bw, gain);
         o.cwnd = self.next_cwnd();
+
+        // Copies of new data only while the path would be idle otherwise. Those of
+        // retransmissions are few, and always worth it if somebody waits for them.
+        let t = &*self.t;
+        let most = i.extra * COPY_UNIT;
+        o.copies = if t.full && waiting {
+            // decided in plan_repeats()
+            t.want.min(most)
+        } else if (i.idle || t.round_cnt < 12 && i.in_flight < 400) && t.lossy {
+            most.min(2 * COPY_UNIT)
+        } else {
+            0
+        };
+        o.copies_again = if self.waited(10) || (i.idle || i.in_loss) && gap {
+            // If we have just caused the loss ourselves, more of the same would only
+            // go on like that. Where packets change their order, most of it was no
+            // loss. And Down is for finding out what gets lost without our doing.
+            if self.t.state == State::Down && (!gap || self.t.excess) {
+                0
+            } else if i.in_loss {
+                most
+            } else {
+                let needed = self.again_needed() * COPY_UNIT;
+                if self.t.excess || self.t.disorder {
+                    needed.min(COPY_UNIT)
+                } else {
+                    needed
+                }
+            }
+        } else {
+            0
+        };
+        // While copies of everything are on their way, a gap mostly fills by itself.
+        self.t.copies_seen |= o.copies != 0;
+        o.eager = (self.t.eager && o.copies == 0) as u32;
+        o.gap_us = clamp(self.srtt() / 16, 2 * MS, 10 * MS);
     }
 
     /// A valid delivery rate sample came with this ACK.
     fn sample(&mut self, elapsed: u32, o: &mut Output) {
         let i = self.i;
+        let min_rtt = self.t.min_rtt();
         let t = &mut *self.t;
 
         // Startup doubles per round trip only if B follows every ACK
-        if t.state() == State::Startup {
+        if t.state == State::Startup {
             let interval = (i.interval_us as u64).max(1);
             let mut bw = i.sample_delivered as u64 * BW_UNIT / interval;
 
-            if t.min_rtt_us >= MS {
+            if min_rtt >= MS {
                 bw = div(
                     bw.wrapping_mul(LOSS_UNIT as u64),
                     LOSS_UNIT - t.p0().min(P0_MAX),
@@ -1925,16 +1540,16 @@ impl Flow<'_> {
 
         // No round trip is shorter than min_rtt; with reordering an early packet
         // can make it look like one.
-        if after(self.t.round_end(), i.prior_delivered) || elapsed < self.t.min_rtt_us {
+        if after(self.t.round_end(), i.prior_delivered) || elapsed < self.t.min_rtt() {
             return;
         }
         if elapsed >= ROUND_MIN_US {
             self.end_round(o);
-        } else if self.t.settled() == 0 {
+        } else if !self.t.settled {
             // Short RTT. What was sent in the previous state is ACKed by now;
             // measure the current one for the rest of the round.
-            self.start_round(self.t.state());
-            self.t.set_settled(1);
+            self.start_round(self.t.state);
+            self.t.settled = true;
         }
     }
 
@@ -1945,18 +1560,26 @@ impl Flow<'_> {
             MS
         };
 
+        // The usual 10 packets take several round trips to get anywhere. Most peers
+        // have room for 64 KB from the start.
+        let cwnd = self.i.cwnd.max(CWND_FIRST);
         *self.t = Tide {
-            min_rtt_us,
-            min_rtt_stamp: self.i.jiffies,
-            prior_cwnd: self.i.cwnd,
+            min_rtt_us: [min_rtt_us, NO_RTT],
+            min_rtt_ms: self.now_ms(),
+            prior_cwnd: cwnd,
+            loss: self.i.recalled,
+            next_pause: 48,
+            boost: 256,
+            checks: 4,
+            next_eager_pause: 32,
+            lossy: self.i.recalled > LOSS_UNIT / 500,
             ..Tide::default()
         };
         self.start_round(State::Startup);
         self.t.enter_startup();
         Output {
-            pacing_rate: self
-                .pacing_rate(bandwidth(self.i.cwnd, rtt), State::Startup.pacing_gain()),
-            cwnd: self.i.cwnd,
+            pacing_rate: self.pacing_rate(bandwidth(cwnd, rtt), State::Startup.pacing_gain()),
+            cwnd,
             ..Output::default()
         }
     }
@@ -1987,11 +1610,6 @@ mod tests {
                 let x = rng.next() >> shift;
                 let r = isqrt(x) as u128;
                 assert!(r * r <= x as u128 && (r + 1) * (r + 1) > x as u128, "{x}");
-
-                let x = x >> 1;
-                let r = cbrt(x) as u128;
-                assert!(r.pow(3) <= x as u128, "{x}");
-                assert!(r == (1 << 21) - 1 || (r + 1).pow(3) > x as u128, "{x}");
             }
         }
     }
@@ -2022,23 +1640,6 @@ mod tests {
     }
 
     #[test]
-    fn every_packed_field_keeps_to_itself() {
-        let mut t = Tide::default();
-
-        t.set_rounds_left(127);
-        t.set_queued_cnt(9);
-        t.set_up_backoff(2);
-        t.set_early(1);
-        t.set_rounds_left(3);
-        assert_eq!((t.rounds_left(), t.queued_cnt()), (3, 9));
-        assert_eq!((t.up_backoff(), t.early(), t.trial_bits()), (2, 1, 0));
-        t.set_dip_ms(65535);
-        t.set_rival_ms(RIVAL_MS);
-        t.set_dip_ms(1);
-        assert_eq!((t.dip_ms(), t.rival_ms()), (1, RIVAL_MS as u32));
-    }
-
-    #[test]
     fn loss_test_knows_the_floor() {
         let mut t = Tide::default();
 
@@ -2064,169 +1665,225 @@ mod tests {
         assert!(t.p0() < LOSS_UNIT * 16 / 100);
     }
 
-    /// Queue in ms, one value per round of 50 ms, as a competing flow sees it.
-    /// Returns whether it took the competitor for one that never yields.
-    fn rival_seen(queue_ms: &[u32]) -> bool {
-        let i = Input::default();
+    const BW: u32 = 1_000_000;
+
+    /// 1 Gbit/s or so at 100 ms, in Cruise.
+    fn cruising() -> Tide {
         let mut t = Tide {
-            min_rtt_us: 50 * MS,
+            min_rtt_us: [100 * MS, NO_RTT],
+            round_rtt_us: 100 * MS,
+            peak_bw: BW,
+            rounds_left: 5,
+            boost: 256,
+            state: State::Cruise,
+            sent: State::Cruise,
             ..Tide::default()
         };
-        let mut seen = false;
+        t.reset_bw(BW);
+        t
+    }
 
-        t.set_state_bits(State::Compete as u32);
-        t.set_rounds_left(100);
-        for q in queue_ms {
-            Flow { t: &mut t, i: &i }.watch_rival(q * MS, 1000, 50, 1000);
-            seen |= t.rival_ms() != 0;
+    /// 100 ms later, `delivered` and `lost` in that time.
+    fn input(delivered: u32, lost: u32) -> Input {
+        Input {
+            mstamp: 100_000,
+            max_pacing_rate: u64::MAX,
+            rtt_us: 100_000,
+            srtt_us: 800_000,
+            delivered,
+            lost,
+            cwnd: 10_000,
+            cwnd_clamp: u32::MAX,
+            window: 4000,
+            mtu: 1500,
+            extra: 3,
+            ..Input::default()
         }
-        seen
     }
 
     #[test]
-    fn the_last_round_of_cruise_leaves_compete_alone() {
-        // the packets ACKed in the first round of Compete were sent in Cruise
-        for lost in [0, 5, 500] {
-            let i = Input {
-                mstamp: 50_000,
-                delivered: 1000,
-                lost,
-                ..Input::default()
-            };
-            let mut t = Tide {
-                min_rtt_us: 50 * MS,
-                round_rtt_us: 50 * MS,
-                ..Tide::default()
-            };
-            t.set_state_bits(State::Compete as u32);
-            t.set_sent_bits(State::Cruise as u32);
-            t.set_rounds_left(100);
-            t.set_rival_ms(RIVAL_GREEDY_MS);
-            t.set_dip_ms(7);
-            t.set_q_high(9 * MS);
-            t.set_claim(123_456);
+    fn neither_loss_nor_queue_slows_us_down() {
+        let mut t = cruising();
+        let i = input(1000, 5000);
+
+        t.round_rtt_us = 400 * MS;
+        for _ in 0..5 {
             Flow { t: &mut t, i: &i }.end_round(&mut Output::default());
-            assert_eq!(t.rival_ms(), RIVAL_GREEDY_MS as u32);
-            assert_eq!((t.dip_ms(), t.q_high(), t.claim()), (7, 9 * MS, 123_456));
+            t.round_rtt_us = 400 * MS;
+            t.round_delivered = 0;
+            t.loss_delivered = 0;
+            t.loss_lost = 0;
+            t.round_us = 0;
         }
+        assert_eq!(t.bw.get(), BW);
     }
 
     #[test]
-    fn a_pause_of_bbr_is_recognised() {
-        assert!(rival_seen(&[45, 45, 45, 0, 0, 0, 0, 0, 45]));
+    fn our_own_copies_are_not_the_floor() {
+        let floor = |own_loss, lost| {
+            let mut t = cruising();
+            t.sent = State::Down;
+            t.own_loss = own_loss;
+            for _ in 0..20 {
+                t.update_p0(20, 1000, false);
+            }
+            let old = t.p0();
+            Flow {
+                t: &mut t,
+                i: &input(6000, lost),
+            }
+            .end_round(&mut Output::default());
+            (t.p0(), old)
+        };
+
+        let (new, old) = floor(false, 2000);
+        assert!(new > old * 2);
+        let (new, old) = floor(true, 2000);
+        assert!(new <= old);
+        // but good news are always welcome
+        let (new, old) = floor(true, 0);
+        assert!(new < old / 2, "{new} {old}");
     }
 
-    #[test]
-    fn others_are_not_taken_for_bbr() {
-        // CUBIC: everybody goes down to 0.7, then the queue builds up again
-        assert!(!rival_seen(&[45, 48, 50, 20, 21, 23, 26, 30, 36, 45]));
-        // the same in a buffer so small that 0.7 empties it
-        assert!(!rival_seen(&[18, 19, 20, 0, 0, 0, 0, 0, 0, 3, 8, 14]));
-        // another TIDE looks whether the queue is still there
-        assert!(!rival_seen(&[45, 45, 45, 4, 0, 0, 45, 45]));
-    }
-
-    /// One round of Startup at `percent` of the rate before, with `loss` percent.
-    fn startup_goes_on(percent: u32, loss: u32, queue: bool) -> bool {
-        startup_goes_on_after(1000, percent, loss, queue)
-    }
-
-    /// The same with `n` packets in the round.
-    fn startup_goes_on_after(n: u32, percent: u32, loss: u32, queue: bool) -> bool {
+    /// One round of Startup with `n` packets at `percent` of the rate before, with
+    /// `loss` percent.
+    fn startup_goes_on(n: u32, percent: u32, loss: u32, queue: bool) -> bool {
         let i = Input::default();
         let mut t = Tide::default();
-        let bw = 1_000_000;
 
-        t.set_full_bw(bw);
+        t.full_bw = BW;
         Flow { t: &mut t, i: &i }.after_startup(&Round {
             n,
-            lost: n / 100 * loss,
-            p0: 0,
             p: LOSS_UNIT / 100 * loss,
             queue: 0,
-            queue_target: 5 * MS,
-            queued: queue,
             empty: !queue,
-            excess: loss > 0,
             congested: loss > 0,
-            bw: bw / 100 * percent,
-            old_bw: bw,
-            elapsed: 50 * MS,
+            bw: BW / 100 * percent,
+            old_bw: BW,
         }) == State::Startup
     }
 
     #[test]
     fn startup_ends_at_a_full_pipe_only() {
         // three times the capacity, no buffer: the rate stays, two thirds are lost
-        assert!(!startup_goes_on(100, 60, false));
+        assert!(!startup_goes_on(1000, 100, 60, false));
         // but from a few packets we cannot tell that from random loss
-        assert!(startup_goes_on_after(50, 100, 60, false));
+        assert!(startup_goes_on(50, 100, 60, false));
         // a buffer that overflows
-        assert!(!startup_goes_on(110, 10, true));
+        assert!(!startup_goes_on(1000, 110, 10, true));
         // still growing in spite of random loss
-        assert!(startup_goes_on(180, 10, false));
+        assert!(startup_goes_on(1000, 180, 10, false));
         // a stall and the burst of losses that ends it
-        assert!(startup_goes_on(7, 60, false));
+        assert!(startup_goes_on(1000, 7, 60, false));
     }
 
     #[test]
-    fn copies_go_to_the_packets_that_matter() {
-        let bulk = Packet {
-            allowed: 7,
-            len: 1448,
-            unsent: 1_000_000,
-            segments: 1,
-            lost: 500,
-            room: true,
-            ..Packet::default()
+    fn a_startup_that_ended_too_early_goes_on() {
+        let next = |bw| {
+            let i = input(0, 0);
+            let mut t = cruising();
+            t.checks = 4;
+            t.state = State::Up;
+            assert_eq!(Flow { t: &mut t, i: &i }.gain(), GAIN_UNIT * 2);
+            t.state = State::Down;
+            t.sent = State::Up;
+            let next = Flow { t: &mut t, i: &i }.after_cruise(&Round {
+                n: 1000,
+                p: 0,
+                queue: 0,
+                empty: true,
+                congested: false,
+                bw,
+                old_bw: BW,
+            });
+            (next, t.checks)
         };
-        let last = Packet { unsent: 0, ..bulk };
 
-        assert!(!bulk.wants_copy());
-        assert!(!Packet {
-            again: true,
-            ..bulk
-        }
-        .wants_copy());
-        assert!(last.wants_copy());
-        assert!(Packet {
-            again: true,
-            ..last
-        }
-        .wants_copy());
-        // the timer expired again and again
-        let stuck = Packet {
-            again: true,
-            stuck: true,
-            ..bulk
+        assert_eq!(next(BW / 2 * 3), (State::Startup, 3));
+        assert_eq!(next(BW), (State::Cruise, 0));
+    }
+
+    #[test]
+    fn everything_is_copied_only_while_the_window_is_the_limit() {
+        let copies = |full, waiting_ms, idle, lossy| {
+            let mut t = cruising();
+            t.round_cnt = 100;
+            t.full = full;
+            t.waiting_ms = waiting_ms;
+            t.want = 2 * COPY_UNIT;
+            t.lossy = lossy;
+            t.loss = LOSS_UNIT / 20;
+            let mut o = Output::default();
+            let i = Input {
+                mstamp: 10_000_000,
+                idle,
+                ..input(0, 0)
+            };
+            Flow { t: &mut t, i: &i }.ack(&mut o);
+            (o.copies / COPY_UNIT, o.copies_again / COPY_UNIT)
         };
-        assert!(stuck.wants_copy());
-        assert!(!Packet {
-            allowed: 5,
-            ..stuck
+
+        assert_eq!(copies(true, 9_950, false, true), (2, 3));
+        assert_eq!(copies(false, 9_950, false, true), (0, 3));
+        // waited long ago
+        assert_eq!(copies(true, 1_000, false, true), (0, 0));
+        // the last packets of an answer: nothing else to send anyway
+        assert_eq!(copies(false, 0, true, true), (2, 3));
+        // a path that loses nothing gets no copies
+        assert_eq!(copies(false, 0, true, false).0, 0);
+    }
+
+    #[test]
+    fn retransmissions_get_as_many_copies_as_it_takes() {
+        let needed = |window, loss| {
+            let mut t = cruising();
+            t.peak_bw = BW / 100; // 60 packets per round trip
+            t.loss = LOSS_UNIT / 100 * loss;
+            let i = Input {
+                window,
+                ..input(0, 0)
+            };
+            Flow { t: &mut t, i: &i }.again_needed()
+        };
+
+        // hardly more than a round trip: no second chance
+        assert_eq!(needed(70, 1), 3);
+        // time for many
+        assert_eq!(needed(1000, 1), 0);
+        assert!(needed(200, 30) > needed(200, 5));
+    }
+
+    #[test]
+    fn retransmits_at_once_where_packets_keep_their_order() {
+        let mut t = Tide {
+            next_eager_pause: 32,
+            ..Tide::default()
+        };
+
+        for _ in 0..3 {
+            t.watch_order(0, ORDERLY_PKTS / 2, 0);
         }
-        .wants_copy());
-        // all is sent only because the send buffer is full
-        assert!(!Packet {
-            room: false,
-            ..last
+        assert!(!t.eager);
+        for _ in 0..3 {
+            t.watch_order(0, ORDERLY_PKTS / 2, 0);
         }
-        .wants_copy());
-        // a path that loses nothing gets no copies, except of the handshake
-        assert!(!Packet { lost: 0, ..last }.wants_copy());
-        assert!(Packet {
-            syn: true,
-            lost: 0,
-            len: 0,
-            ..bulk
+        assert!(t.eager);
+        // one late packet is enough
+        t.watch_order(0, 1000, 1);
+        assert!(!t.eager && t.disorder);
+        for _ in 0..30 {
+            t.watch_order(0, 1000, 1);
         }
-        .wants_copy());
-        assert!(!Packet {
-            allowed: 0,
-            syn: true,
-            ..bulk
+        assert!(!t.eager);
+        for _ in 0..5 {
+            t.watch_order(0, 1000, 1);
         }
-        .wants_copy());
+        assert!(t.eager);
+        // and so is a sudden loss that was not there before
+        for _ in 0..10 {
+            t.watch_order(LOSS_UNIT / 5, 1000, 1);
+        }
+        assert!(!t.eager);
     }
 
     /// Any input, however absurd, must leave a window and a rate behind. Overflow
@@ -2246,15 +1903,16 @@ mod tests {
                 lost: r(),
                 cwnd: 10,
                 cwnd_clamp: u32::MAX,
+                window: r(),
                 mtu: 1500,
-                hz: 250,
+                recalled: r() & 0xffff,
                 ..Input::default()
             };
             let mut o = Output::default();
             let mut t = Tide::default();
 
             Flow { t: &mut t, i: &i }.init(r());
-            for _ in 0..12 {
+            for _ in 0..14 {
                 i.mstamp += r() as u64;
                 i.rtt_us = r() as i64 - 2;
                 i.interval_us = r() as i64 - 2;
@@ -2263,14 +1921,25 @@ mod tests {
                 i.prior_delivered = i.delivered.wrapping_sub(r() & 0xff);
                 i.losses = (r() & 0xfff) as i32;
                 i.lost = i.lost.wrapping_add(i.losses as u32);
+                i.copies = i.copies.wrapping_add(r());
+                i.dups = i.dups.wrapping_add(r());
+                i.late = i.late.wrapping_add(r() & 1);
+                i.window = r();
+                i.extra = r() & 3;
                 i.acked = r();
                 i.in_flight = r();
-                i.jiffies = i.jiffies.wrapping_add(r());
                 i.random = r();
                 i.in_loss = r() & 7 == 0;
                 i.app_limited = r() & 7 == 0;
+                i.window_full = r() & 3 == 0;
+                i.blocked = i.window_full;
+                i.idle = r() & 3 == 0;
+                if r() & 15 == 0 {
+                    t.rto(i.delivered, i.lost);
+                }
                 Flow { t: &mut t, i: &i }.ack(&mut o);
                 assert!(o.cwnd >= CWND_MIN);
+                assert!(o.copies.max(o.copies_again) <= i.extra * COPY_UNIT);
                 i.cwnd = o.cwnd;
                 i.pacing_rate = o.pacing_rate;
             }

@@ -1,0 +1,6 @@
+# Paths that change all the time. Compare the share of what the path could carry.
+CC@0 100 80 0 1 25 WM=64 RM=6 VARY=8:6:40:30
+CC@0 200 200 0 1 25 WM=64 VARY=7:15:60:30
+CC@0 300 180 0 1 25 WM=64 VARY=4:8:50:40
+CC@0 300 180 0 1 25 WM=64 VARY=5:3:30:40
+CC@0 300 50 0 1 25 WM=64 VARY=6:8:40:40

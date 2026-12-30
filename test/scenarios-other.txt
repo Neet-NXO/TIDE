@@ -1,0 +1,22 @@
+# All that did not fit elsewhere, with the windows of real machines.
+CC@0 100 40 0 1 20 RM=6 WM=64
+CC@0 100 40 loss_1% 0.1 20 RM=6 WM=64
+CC@0 100 40 loss_1% 10 20 RM=6 WM=64
+CC@0 20 100 loss_10% 2 25 RM=6 WM=64
+CC@0 100 50 loss_30% 1 20 RM=6 WM=64
+CC@0 100 100 loss_5% 1 20 RM=6 WM=64 RLOSS=loss_5%
+CC@0 100 600 loss_1% 1 40 RM=6 WM=64 SKIP=12
+CC@0 100 60 loss_2% 1 25 RM=6 WM=64 CHANGE=8:100:loss_100%/9:100:loss_2%/14:100:loss_100%/15:100:loss_2%/20:100:loss_100%/21:100:loss_2%
+# token buckets
+CC@0 200 40 0 1 20 RM=6 WM=64 POLICE=250000
+CC@0 200 150 loss_3% 1 24 RM=6 WM=64 POLICE=500000
+CC@0 100 100 loss_2% 1 24 RM=6 WM=64 POLICE=200000
+# batches, jitter, reordering
+CC@0 300 50 loss_1% 1 20 RM=6 WM=64 SLOT=10:30
+CC@0 100 180 loss_1% 1 24 RM=6 WM=64 SLOT=5:20
+CC@0 300 50 loss_1% 1 20 RM=6 WM=64 JITTER=5ms_distribution_normal
+CC@0 300 50 0 1 20 RM=6 WM=64 EXTRA=reorder_2%_50%
+# without the limit of a client: from server to server, both with large buffers
+CC@0 1000 50 loss_5% 1 14
+CC@0 1000 180 loss_10% 1 18 SKIP=7
+CC@0 1000 180 loss_gemodel_3%_17% 1 18 SKIP=7 JITTER=5ms

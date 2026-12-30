@@ -20,7 +20,7 @@ export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 repo=https://github.com/Neet-NXO/TIDE
 here='' # stays empty if this comes through a pipe
 [ ! -f "${BASH_SOURCE[0]:-}" ] || here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-sources=(Makefile dkms.conf glue.c copies.c paths.c tide.h tide.rs)
+sources=(Makefile dkms.conf glue.c copies.c memory.c tide.h tide.rs)
 pulled=/var/cache/tcp-tide-src
 work=/var/cache/tcp-tide
 rustdir=/opt/tcp-tide/rust
@@ -64,8 +64,8 @@ usage() {
 	  uninstall   卸载，恢复安装前的设置
 
 	选项（只用于 install 和 update，不写就保持原来的值）：
-	  --greedy=Y|N   遇到 BBR 或令牌桶时是否尽量抢带宽，默认 Y
-	  --copies=0..7  提前多发：1 握手包，2 重传包，4 数据末尾，相加；默认 7
+	  --extra=0..4   线路空着等窗口时，没确认的包最多提前多发几份，默认 3；
+	                 越大越快，也越费流量，0 为关闭
 
 	环境变量 RUST_MIRROR 可以指定下载 Rust 编译器的镜像，如 https://rsproxy.cn/dist
 	EOF
@@ -213,10 +213,13 @@ with_dnf() {
 		die "装不上 dkms，请先启用 EPEL 软件源。"
 }
 
+module_dirs() { find /lib/modules -mindepth 1 -maxdepth 1 -printf '%f\n'; }
+
 packages() {
-	local tool missing=''
+	local tool missing='' kernels new
 
 	step "安装编译工具和内核头文件"
+	kernels=$(module_dirs)
 	for tool in gcc make curl xz tar dkms modprobe ip tc unshare; do
 		command -v $tool >/dev/null || missing+=" $tool"
 	done
@@ -231,6 +234,9 @@ packages() {
 		die "不认识这个发行版的包管理器，请先手动安装：$missing"
 	fi
 	have_headers || die "内核头文件仍然不完整：$kdir"
+	# On Debian the headers of a kernel need the kernel itself.
+	new=$(module_dirs | grep -vxF "$kernels" | tr '\n' ' ' || true)
+	[ -z "$new" ] || warn "头文件的更新带来了新内核 ${new% }，下次重启会用它，模块也会装进去。"
 	! grep -q '^CONFIG_CC_IS_CLANG=y' "$kdir/include/config/auto.conf" ||
 		die "这个内核是用 clang 编译的（见于一些第三方内核），本脚本没有支持。" \
 			"请换用发行版自带的内核。"
@@ -436,13 +442,11 @@ silence_others() {
 }
 
 set_params() {
-	local g=$greedy c=$copies
+	local e=$extra
 
-	[ -n "$g" ] || g=$(sed -n 's/.*greedy=\([YN]\).*/\1/p' "$param_conf" 2>/dev/null || true)
-	[ -n "$c" ] || c=$(sed -n 's/.*copies=\([0-7]\).*/\1/p' "$param_conf" 2>/dev/null || true)
-	echo "options tcp_tide greedy=${g:-Y} copies=${c:-7}" >"$param_conf"
-	[ ! -w $params/greedy ] || echo "${g:-Y}" >$params/greedy
-	[ ! -w $params/copies ] || echo "${c:-7}" >$params/copies
+	[ -n "$e" ] || e=$(sed -n 's/.*extra=\([0-4]\).*/\1/p' "$param_conf" 2>/dev/null || true)
+	echo "options tcp_tide extra=${e:-3}" >"$param_conf"
+	[ ! -w $params/extra ] || echo "${e:-3}" >$params/extra
 }
 
 persist() {
@@ -493,7 +497,7 @@ status() {
 	if [ ! -d /sys/module/tcp_tide ]; then
 		say "模块            没有加载"
 	else
-		say "模块            $(cat /sys/module/tcp_tide/version)，greedy=$(cat $params/greedy) copies=$(cat $params/copies 2>/dev/null || echo 不支持)"
+		say "模块            $(cat /sys/module/tcp_tide/version)$(sed 's/^/，extra=/' $params/extra 2>/dev/null || echo '，旧版本，重启后换成新的')"
 	fi
 	say "系统默认算法    $(get net.ipv4.tcp_congestion_control)"
 	say "队列算法        $(get net.core.default_qdisc)"
@@ -541,8 +545,8 @@ main() {
 		case $arg in
 		install | update) command=install ;;
 		status | uninstall) command=$arg ;;
-		--greedy=[YN]) greedy=${arg#*=} ;;
-		--copies=[0-7]) copies=${arg#*=} ;;
+		--extra=[0-4]) extra=${arg#*=} ;;
+		--greedy=* | --copies=*) warn "0.4 版起没有这个选项了，忽略 $arg" ;;
 		-h | --help) usage && return ;;
 		*) usage >&2 && return 2 ;;
 		esac
@@ -563,5 +567,5 @@ main() {
 
 # Nothing has run up to here, so a download that breaks off does no harm. And what
 # it starts must not read the rest of the script from the pipe.
-greedy='' copies=''
+extra=''
 main "$@" </dev/null

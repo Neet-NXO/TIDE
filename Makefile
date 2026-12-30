@@ -7,8 +7,7 @@
 ifneq ($(KBUILD_EXTMOD),)
 
 obj-m := tcp_tide.o
-tcp_tide-y := glue.o paths.o tide.o
-tcp_tide-$(CONFIG_NETFILTER) += copies.o
+tcp_tide-y := glue.o copies.o memory.o tide.o
 
 tide-target-$(CONFIG_X86_64)	:= x86_64-unknown-none
 tide-target-$(CONFIG_ARM64)	:= aarch64-unknown-none-softfloat
